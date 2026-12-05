@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { createApp } from '../src/app';
 import { isAllowedEmail } from '../src/auth';
 import { buildCloudflarePlatform } from '../src/platform/cloudflare/platform';
+import { deploySite } from '../src/sites';
 
 const app = createApp((c) => buildCloudflarePlatform(c.env, c.executionCtx));
 
@@ -38,6 +39,84 @@ describe('auth=google', () => {
     const browser = await fetchAs(googleEnv, '/', { headers: { accept: 'text/html' } });
     expect(browser.status).toBe(302);
     expect(browser.headers.get('location')).toContain('/auth/login');
+  });
+
+  it('serves the open pages with no session, and only ever the platform files', async () => {
+    // A deployed `home` site shadows the dashboard, and must not publish a file
+    // under an open page's name (or its `.html` twin) to the world.
+    const ctx = createExecutionContext();
+    await deploySite(
+      buildCloudflarePlatform(googleEnv, ctx),
+      'home',
+      [
+        'llms.txt',
+        'llms.txt.html',
+        'skill.md',
+        'sdk.md.html',
+        'skill.html',
+        'app.css',
+        'header.js',
+        'index.html',
+      ].map((path) => ({ path, file: new File(['NOT-THE-PLATFORM-FILE'], path) })),
+      'ci@brisk',
+      false,
+      [],
+    );
+    await waitOnExecutionContext(ctx);
+    const ci = { authorization: 'Bearer ci-token' };
+    try {
+      for (const path of ['/skill', '/app.css', '/header.js']) {
+        const res = await fetchAs(googleEnv, path);
+        expect(res.status, path).toBe(200);
+        expect(await res.text(), path).not.toContain('NOT-THE-PLATFORM-FILE');
+      }
+      const platform = async (res: Response) => {
+        expect(res.status).toBe(200);
+        expect(res.headers.get('content-type')).toContain('text/plain');
+        expect((await res.text()).startsWith('# Brisk\n')).toBe(true);
+      };
+      await platform(await fetchAs(googleEnv, '/llms.txt'));
+      for (const path of ['/skill.md', '/sdk.md']) {
+        const res = await fetchAs(googleEnv, path);
+        expect(res.status, path).toBe(200);
+        expect(res.headers.get('content-type'), path).toContain('text/markdown');
+        expect(await res.text(), path).not.toContain('NOT-THE-PLATFORM-FILE');
+      }
+      // The SDK header can't steer it onto a site, and a member sees the same.
+      await platform(
+        await fetchAs(googleEnv, '/llms.txt', { headers: { 'x-brisk-site': 'home' } }),
+      );
+      await platform(await fetchAs(googleEnv, '/llms.txt', { headers: ci }));
+      // Whoever could already read the site keeps its own shell assets.
+      const own = await fetchAs(googleEnv, '/app.css', { headers: ci });
+      expect(await own.text()).toBe('NOT-THE-PLATFORM-FILE');
+      const visitor = await fetchAs(publicEnv, '/header.js');
+      expect(await visitor.text()).toBe('NOT-THE-PLATFORM-FILE');
+      // On a site's own host the path is that site's file: members only.
+      expect((await fetchUrl(googleEnv, 'http://home.localhost/llms.txt')).status).toBe(401);
+      expect((await fetchUrl(googleEnv, 'http://somesite.localhost/llms.txt')).status).toBe(401);
+      // The rest of the deployed home site stays behind login.
+      expect((await fetchAs(googleEnv, '/index.html')).status).toBe(401);
+    } finally {
+      await fetchAs(googleEnv, '/api/sites/home', { method: 'DELETE', headers: ci });
+    }
+  });
+
+  it('serves the /skill page and every asset it loads with no session', async () => {
+    const page = await fetchAs(googleEnv, '/skill', { headers: { accept: 'text/html' } });
+    expect(page.status).toBe(200);
+    const html = await page.text();
+    expect(html).toContain('The Brisk skill');
+
+    const assets = [...html.matchAll(/<(?:script|link)\b[^>]*\b(?:src|href)="(\/[^"]+)"/g)].map(
+      (m) => m[1]!,
+    );
+    expect(assets).toContain('/app.css');
+    for (const path of assets) {
+      expect((await fetchAs(googleEnv, path)).status, path).toBe(200);
+    }
+    // Links out of the page still need a login.
+    expect((await fetchAs(googleEnv, '/docs')).status).toBe(401);
   });
 
   it('builds an https OAuth redirect_uri when TLS is terminated upstream', async () => {
@@ -82,6 +161,18 @@ describe('auth=google', () => {
     expect(new URL(local.headers.get('location')!).searchParams.get('redirect_uri')).toBe(
       'http://localhost/auth/callback',
     );
+  });
+
+  it('marks cookies Secure exactly when the public origin is https', async () => {
+    // Every cookie this server writes — the 7-day session JWT, the CSRF cookie,
+    // the OAuth state cookie below — takes its Secure flag from the same
+    // derivation. Losing it puts them on the wire in clear on an https-fronted
+    // instance, and no other assertion in the suite would notice.
+    const proxied = await fetchUrl(googleEnv, 'http://brisk.example.com/auth/login');
+    expect(proxied.headers.get('set-cookie')).toContain('Secure');
+
+    const local = await fetchUrl(googleEnv, 'http://localhost/auth/login');
+    expect(local.headers.get('set-cookie')).not.toContain('Secure');
   });
 
   it('accepts the CI deploy token and attributes it as ci@brisk', async () => {
@@ -182,9 +273,71 @@ describe('visibility=public (demo mode)', () => {
     expect(member.headers.get('cache-control')).toBe('no-cache');
   });
 
+  it('seeks for visitors without the cache ever holding a slice', async () => {
+    const clip = '0123456789'.repeat(10);
+    const form = new FormData();
+    form.append('files', new File(['<h1>demo</h1>'], 'index.html'));
+    form.append('files', new File([clip], 'clip.mp4'));
+    await fetchAs(publicEnv, '/api/deploy/seekable', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ci-token' },
+      body: form,
+    });
+    const slice = () =>
+      fetchAs(publicEnv, '/s/seekable/clip.mp4', { headers: { range: 'bytes=10-19' } });
+
+    // A slice first, against a cold cache: were it stored under the file's key,
+    // the next visitor would be handed ten bytes as the whole video.
+    const cold = await slice();
+    expect(cold.status).toBe(206);
+    expect(await cold.text()).toBe(clip.slice(10, 20));
+
+    const whole = await fetchAs(publicEnv, '/s/seekable/clip.mp4');
+    expect(whole.status).toBe(200);
+    expect(whole.headers.get('cache-control')).toBe('public, max-age=300');
+    expect(await whole.text()).toBe(clip);
+
+    // And with the whole file now cached, a seek still gets its slice.
+    const warm = await slice();
+    expect(warm.status).toBe(206);
+    expect(warm.headers.get('content-range')).toBe('bytes 10-19/100');
+    expect(await warm.text()).toBe(clip.slice(10, 20));
+  });
+
+  it('304s a visitor who already holds the file, cached copy or not', async () => {
+    const form = new FormData();
+    form.append('files', new File(['body{}'], 'style.css'));
+    await fetchAs(publicEnv, '/api/deploy/revalidated', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ci-token' },
+      body: form,
+    });
+    const first = await fetchAs(publicEnv, '/s/revalidated/style.css');
+    const etag = first.headers.get('etag')!;
+    expect(await first.text()).toBe('body{}');
+
+    // The second request is answered from the visitor cache; the tag on the
+    // cached copy is what the check compares.
+    for (const turn of ['miss', 'hit']) {
+      const again = await fetchAs(publicEnv, '/s/revalidated/style.css', {
+        headers: { 'if-none-match': etag },
+      });
+      expect(again.status, turn).toBe(304);
+      expect(again.headers.get('cache-control'), turn).toBe('public, max-age=300');
+      expect(await again.text(), turn).toBe('');
+    }
+  });
+
   it('lets visitors list sites for the dashboard', async () => {
     const res = await fetchAs(publicEnv, '/api/sites');
     expect(res.status).toBe(200);
+  });
+
+  it('lets visitors read /llms.txt (as any GET outside the API would be)', async () => {
+    const res = await fetchAs(publicEnv, '/llms.txt');
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toContain('text/plain');
+    expect((await res.text()).startsWith('# Brisk\n')).toBe(true);
   });
 
   it('ignores x-brisk-site for static serving — no cache poisoning', async () => {

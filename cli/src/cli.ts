@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
 import * as commands from './commands.js';
+import { db } from './db.js';
 import { bold, cyan, dim, yellow } from './ui.js';
+import { CLI_VERSION } from './version.js';
 
 const HELP = `${bold('brisk')} — drop a folder, get a site
 
@@ -9,7 +11,9 @@ ${bold('Usage')}
   brisk init [name]            scaffold a new site folder
   brisk deploy [dir|file]      upload a folder (or one html file), get a URL
   brisk dev [dir|file]         deploy on every file change
-  brisk list                   all sites on the instance
+  brisk list                   all sites on the instance, with their #labels
+  brisk labels                 labels in use and how many sites have each; --json
+  brisk labels suggest <text>  existing labels that fit a site described in <text>
   brisk open [site]            open a site in the browser
   brisk pull <site> [dir]      download a site's source to remix it
 
@@ -20,6 +24,14 @@ ${bold('Accounts')}
   brisk profiles               list profiles (● marks the active one)
   brisk profile use <name>     switch the active profile
   brisk profile set-username <name>  set your deploy identity on the active profile
+
+${bold('Database')} ${dim('(the site’s brisk.db; the site comes from --site, brisk.json, or the folder)')}
+  brisk db get <collection> <id>          print one doc
+  brisk db list <collection>              oldest first; --limit <n> (default 100, max 500), --sort -created
+  brisk db put <collection> <id>          create or fully replace a doc: JSON from --file <path> or stdin
+  brisk db put <collection> --jsonl <f>   upsert many in one run: one {"id":…,"doc":{…}} per line
+  brisk db delete <collection> <id>       delete a doc
+                                          --json for machine output; --timeout <s> per request (default 30)
 
 ${bold('Plugins')}
   brisk plugin list                    installed plugins on the instance
@@ -32,8 +44,11 @@ ${bold('Options')}
   --server <url>               target instance directly, e.g. brisk.example.com
   --profile <name>             use a specific profile for this command
   --username <name>            deploy identity / owner label (default: profile username)
+  --labels <a,b>               deploy with these labels (max 5), overriding brisk.json "labels";
+                               "" clears them. With neither, a redeploy keeps the site's labels
   -f, --force                  overwrite a site owned by someone else
   -y, --yes                    confirm deploying to an open (AUTH=none) public instance
+  -v, --version                print the CLI version
 
 ${bold('Environment')}
   BRISK_PROFILE                like --profile
@@ -49,29 +64,69 @@ async function main(): Promise<void> {
   // any leading global flags to find the command — and let commands.plugin do
   // its own lenient parsing. Leading --server/--profile pass through to it.
   const raw = process.argv.slice(2);
-  const valueFlags = new Set(['--server', '--profile', '--site', '--username']);
+  const valueFlags = new Set([
+    '--server',
+    '--profile',
+    '--site',
+    '--username',
+    '--labels',
+    '--file',
+    '--jsonl',
+    '--limit',
+    '--sort',
+    '--timeout',
+  ]);
   let pi = 0;
   while (pi < raw.length && raw[pi]!.startsWith('-')) {
+    if (raw[pi] === '--version' || raw[pi] === '-v') {
+      console.log(CLI_VERSION);
+      return;
+    }
     pi += valueFlags.has(raw[pi]!) ? 2 : 1;
   }
   if (raw[pi] === 'plugin') {
     return commands.plugin([...raw.slice(0, pi), ...raw.slice(pi + 1)]);
   }
 
+  // parseArgs refuses a dash-leading value after a space, and `--sort -created`
+  // is the natural spelling; glue it on as `--sort=-created`.
+  const argv = raw.flatMap((a, i) =>
+    raw[i - 1] === '--sort'
+      ? []
+      : a === '--sort' && i + 1 < raw.length
+        ? [`--sort=${raw[i + 1]}`]
+        : [a],
+  );
+
   const { values, positionals } = parseArgs({
+    args: argv,
     options: {
       site: { type: 'string' },
       server: { type: 'string' },
       profile: { type: 'string' },
       username: { type: 'string' },
+      labels: { type: 'string' },
       force: { type: 'boolean', short: 'f' },
       yes: { type: 'boolean', short: 'y' },
       help: { type: 'boolean', short: 'h' },
+      version: { type: 'boolean', short: 'v' },
+      // `brisk db` only. Ids and collections never start with a dash and doc
+      // JSON arrives by file or stdin, so db needs no interception like plugin.
+      file: { type: 'string' },
+      jsonl: { type: 'string' },
+      limit: { type: 'string' },
+      sort: { type: 'string' },
+      json: { type: 'boolean' },
+      timeout: { type: 'string' },
     },
     allowPositionals: true,
   });
 
   const [command, ...args] = positionals;
+  if (values.version) {
+    console.log(CLI_VERSION);
+    return;
+  }
   if (values.help || !command) {
     console.log(HELP);
     return;
@@ -82,6 +137,7 @@ async function main(): Promise<void> {
     server: values.server,
     profile: values.profile,
     username: values.username,
+    labels: values.labels,
     force: Boolean(values.force),
     yes: Boolean(values.yes),
   };
@@ -96,11 +152,27 @@ async function main(): Promise<void> {
     case 'list':
     case 'ls':
       return commands.list(flags);
+    case 'labels':
+      if (args[0] === 'suggest') {
+        if (!args[1]) throw new Error('usage: brisk labels suggest "<what the site is>"');
+        return commands.suggestLabels(args.slice(1).join(' '), flags, Boolean(values.json));
+      }
+      return commands.labels(flags, Boolean(values.json));
     case 'open':
       return commands.open(args[0], flags);
     case 'pull':
       if (!args[0]) throw new Error('usage: brisk pull <site> [dir]');
       return commands.pull(args[0], args[1], flags);
+    case 'db':
+      return db(args, {
+        ...flags,
+        file: values.file,
+        jsonl: values.jsonl,
+        limit: values.limit,
+        sort: values.sort,
+        json: Boolean(values.json),
+        timeout: values.timeout,
+      });
     case 'login':
       return commands.login(args[0], flags);
     case 'logout':

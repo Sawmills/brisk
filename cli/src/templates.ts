@@ -48,6 +48,7 @@ const posts = brisk.db.collection('posts');
 const doc   = await posts.create({ title: 'Hello', votes: 0 });   // {id, createdAt, ...}
 const all   = await posts.list({ sort: '-created', limit: 50 });
 await posts.update(doc.id, { votes: 1 });   // shallow merge
+await posts.set('2026-11', { title: 'Nov' });  // own id: create, or replace every field
 await posts.delete(doc.id);
 const stop  = posts.subscribe({                                    // realtime
   onCreate: (doc) => {}, onUpdate: (doc) => {}, onDelete: (id) => {},
@@ -57,6 +58,7 @@ const stop  = posts.subscribe({                                    // realtime
 ### Identity — who is looking at the page
 \`\`\`js
 const user = await brisk.me();   // { email, name, picture? }
+const { users, next } = await brisk.users({ q: 'ana' }); // a page of people who signed in; next → { cursor }
 \`\`\`
 
 ### AI — server holds the keys
@@ -89,4 +91,10 @@ room.on('presence', (members) => {});                 // fires on join/leave
 - Plugins add optional features per site via \`brisk.json\` \`"plugins"\` (e.g.
   \`"plugins": { "comments": false }\` to opt out). Comments is on by default —
   teammates can leave feedback on any element. See \`brisk plugin --help\`.
+- Labels tag the site on the dashboard so teammates can filter by them:
+  \`"labels": ["dashboard", "marketing"]\` in \`brisk.json\` (max 5, lowercase,
+  spaces become dashes). Reuse labels other sites already have (\`brisk labels\`
+  lists them with counts) before inventing new ones. \`brisk deploy --labels a,b\`
+  overrides \`brisk.json\` (and is the only way for a single-file deploy);
+  \`--labels ""\` clears them. A deploy that sets neither keeps the current ones.
 `;

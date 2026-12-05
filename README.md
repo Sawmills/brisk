@@ -203,6 +203,13 @@ instance — so you can't expose one silently.
 | `google`         | `private` (default) | members only                       | members + CI token                          |
 | `google`         | `public`            | **anyone**, read-only, edge-cached | members + CI token                          |
 
+`/llms.txt`, the `/skill` install page, `/skill.md` and `/sdk.md` are the pages
+served without a login (with the stylesheet and scripts `/skill` loads) — they
+hold only this repo's docs, so a teammate or an agent can install the skill
+before signing in. They always come from the platform, even when a deployed
+`home` site has files of the same names; that site's own stylesheet and scripts
+still reach everyone who could already read it.
+
 Members are whoever passes `ALLOWED_EMAILS` / `ALLOWED_EMAIL_DOMAINS`. Three
 credentials exist: the browser session cookie (7 days, covers every site
 subdomain), the personal CLI token from `brisk login` (90 days, attributed to
@@ -216,6 +223,16 @@ npx wrangler secret put ANTHROPIC_API_KEY   # and/or OPENAI_API_KEY
 ```
 
 Keys stay on the server; sites call `brisk.ai.chat(...)` with no setup.
+
+```sh
+npx wrangler secret put TYPESAFE_API_KEY    # optional: label suggestions
+```
+
+With it, `brisk labels suggest "<what the site is>"` (`GET /api/labels/suggested`)
+picks the existing labels that fit a site, using
+[Jev](https://docs.typesafe.ai), or says none does. Each call sends TypeSafe the
+description and the names of the instance's 200 most-used labels — nothing else
+about the sites.
 
 ### Demo mode (public, view-only)
 
@@ -331,13 +348,16 @@ npm install -g @usebrisk/cli       # or run from this repo: node cli/dist/cli.js
 
 brisk init [name]               # scaffold a folder (brisk.json, index.html, AGENTS.md)
 brisk deploy [dir|file]         # upload a folder — or one html file — and get a URL
+                                #   --labels a,b tags it on the dashboard (or "labels" in brisk.json)
 brisk dev [dir|file]            # redeploy on every save
 brisk list                      # everything on the instance
+brisk labels                    # labels in use, most used first; --json
 brisk open [site]               # open in the browser
 brisk pull <site> [dir]         # download any site's source to remix it
 
 brisk login [server]            # log in to an instance, creates a profile
 brisk whoami                    # who you are, where
+brisk --version                 # the CLI's version; it notes when the instance is newer
 brisk profiles                  # list profiles; `brisk profile use <name>` switches
 ```
 
@@ -349,20 +369,36 @@ deploys are then attributed to _you_. Every command takes `--profile <name>`
 `brisk.json` and the CLI picks the matching profile automatically. For CI,
 skip profiles entirely: `BRISK_SERVER` + `BRISK_TOKEN`.
 
+**Labels** tag sites so the dashboard list stays findable as it grows: put
+`"labels": ["dashboard", "marketing"]` in `brisk.json`, or pass
+`--labels dashboard,marketing` (handy for a single-file deploy). Up to five,
+free-form, normalized to lowercase slugs (`Launch Kit` → `launch-kit`);
+`brisk labels` lists the ones in use so you can reuse a spelling. The dashboard
+shows every label with its site count above the list; clicking labels narrows
+the list to sites that have all of them, the counts follow the narrowed list,
+and the URL (`/?labels=dashboard,marketing`) is shareable. `--labels` wins over
+`brisk.json`; a deploy with neither keeps the site's current labels, and
+`--labels ""` clears them.
+
 `brisk init` also drops an `AGENTS.md` so coding agents immediately know the
-SDK — "make me a lunch-voting site" works out of the box.
+SDK — "make me a lunch-voting site" works out of the box. For an agent to know
+Brisk _before_ a folder exists, install the [companion skill](skills/brisk)
+(Claude Code and Codex instructions in its README, or the `/skill` page of any
+instance), and point it at `/llms.txt` on any instance: the whole product — docs, hosting, changelog, the skill and how
+to install it — as one text file, generated from this repo at build time.
 
 ## The SDK
 
 Full reference lives on your instance at `/docs`. The shape of it:
 
-| Namespace                      | What you get                                                              |
-| ------------------------------ | ------------------------------------------------------------------------- |
-| `brisk.db.collection(name)`    | Schemaless JSON docs: `create / list / get / update / delete / subscribe` |
-| `brisk.me()`                   | `{ email, name, picture }` of whoever is looking at the page              |
-| `brisk.ai.chat(prompt, opts?)` | LLM calls proxied through the server's keys                               |
-| `brisk.fs.upload(files)`       | Permanent URLs for user uploads                                           |
-| `brisk.channel(name)`          | Realtime messaging + presence per site                                    |
+| Namespace                      | What you get                                                                    |
+| ------------------------------ | ------------------------------------------------------------------------------- |
+| `brisk.db.collection(name)`    | Schemaless JSON docs: `create / list / get / update / set / delete / subscribe` |
+| `brisk.me()`                   | `{ email, name, picture }` of whoever is looking at the page                    |
+| `brisk.users({ q, cursor })`   | A page of the people who have signed in, searched by name or email (fuzzy)      |
+| `brisk.ai.chat(prompt, opts?)` | LLM calls proxied through the server's keys                                     |
+| `brisk.fs.upload(files)`       | Permanent URLs for user uploads                                                 |
+| `brisk.channel(name)`          | Realtime messaging + presence per site                                          |
 
 Everything is namespaced per site. Docs and channels of one site are invisible
 to another, purely as a convenience (it's all one happy trust bubble).
@@ -385,23 +421,46 @@ Sites opt in via `brisk.json`; each plugin is `mandatory`, on-by-`default`, or
 ```
 
 **The comments plugin** (on by default) is `html-grab` made native: click any
-element, leave a note. Comments start as **local drafts** (localStorage — copy
-them as markdown to hand an agent, zero server writes; note drafts are local to
-the browser, not private — on a path-mode instance every site shares one
-origin's storage), and you **publish** when you want to share. Published
-comments are teammate-visible with realtime updates and a best-effort,
+element, leave a note. Select text first and the comment quotes those exact
+words — highlighted on the page, found again after a redeploy (when the words
+are gone it falls back to the element and says so); a plain click pins the
+comment where you clicked. A comment posts when you submit it: teammates and
+any agent you tag see it at once, and comments update live on every site (a
+reply, an agent's included, shows without a reload), with a best-effort,
 append-only audit trail, and they're reachable from the CLI so an agent can
 close the loop:
 
 ```sh
 brisk plugin comments list   my-site        # open feedback, as a table
-brisk plugin comments export my-site        # markdown an agent can act on
+brisk plugin comments export my-site        # markdown an agent can act on: quote, before/after, selector
 brisk plugin comments reply  my-site <id> "fixed — sentence-cased the heading"
 brisk plugin comments resolve my-site <id>
+brisk plugin comments react   my-site <id> ✅   # 👍 ❤️ 😂 🎉 👀 ✅ ❓ 🔥
+brisk plugin comments mentions              # comments on any site that @mention you
+brisk plugin comments listen  my-site codex 25  # an agent loop: threads waiting for @codex (or @agent)
+brisk plugin comments reply   my-site <id> "done" codex  # answer as that agent
 ```
 
-The widget minimizes to a corner bubble you click to reopen; `Shift+C` fully
-hides it. `brisk plugin list` shows what's installed; `brisk plugin <id> --help`
+**Tags.** Type `@` in a comment to tag a teammate — the picker lists everyone
+who has signed in. Tagged people see it in a Mentions list on the dashboard and
+in the widget. Tag a coding agent — `@claude`, `@codex`, `@opencode`,
+`@gemini`, `@cursor` or `@copilot` — and a teammate's session of it (the
+Brisk skill, told to listen on the site) follows that thread: it answers every
+new message there, edits and redeploys the site when asked, and posts as that
+agent on behalf of whoever runs it. `@agent` goes to whichever listening agent
+session takes it first. The widget shows which agents are listening. A session
+stops after 30 idle minutes, or when its owner stops it.
+
+Select text on a page and a small bar offers **Comment** or **React**: a
+reaction drops one of eight emoji on those words at once, and every comment and
+reply takes the same emoji as chips you click to add or remove yours. Pins
+count once per site, so no two share a number. The comments panel lists this page's threads (or every page of the site), the
+ones you haven't read first: open one to read and answer its replies, resolve,
+reopen or delete it, or mark it unread to come back to it. A new reply from
+someone else makes a thread unread again; your own never do. On screens 900px
+and wider the panel docks and pushes the page aside (elements the page pins
+with `position: fixed` stay put); narrower, it overlays. The widget minimizes
+to a corner bubble you click to reopen; `Shift+C` fully hides it. `brisk plugin list` shows what's installed; `brisk plugin <id> --help`
 lists a plugin's verbs, loaded live from the server.
 
 ## Architecture
@@ -500,8 +559,9 @@ wizard), [`deploy/`](deploy) (Dockerfile, Compose stack, Helm chart), and
 
 ### Releasing
 
-`@usebrisk/cli` and `@usebrisk/sdk` publish to npm in lockstep. Bump both to
-the same version, then push a matching tag:
+`@usebrisk/cli` and `@usebrisk/sdk` publish to npm in lockstep. Bump both, and
+`worker/package.json` (the version instances report to the CLI), to the same
+version, then push a matching tag:
 
 ```sh
 git tag v0.1.1 && git push origin v0.1.1
@@ -509,8 +569,9 @@ git tag v0.1.1 && git push origin v0.1.1
 
 The [`release`](.github/workflows/release.yml) workflow builds, runs the CI
 gates, publishes both packages, and cuts a GitHub release. It fires only on
-`v*` tags — nothing publishes on ordinary pushes. Requires an `NPM_TOKEN`
-repo secret (an npm automation token scoped to the `@usebrisk` org).
+`v*` tags — nothing publishes on ordinary pushes. It publishes through npm
+trusted publishing (OIDC), so there is no npm token secret: each package on
+npmjs.com names `tomperi/brisk` and `release.yml` as its trusted publisher.
 
 ## License
 

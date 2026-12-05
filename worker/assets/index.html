@@ -42,6 +42,7 @@
           <a href="/docs">docs</a>
           <a href="/host">hosting</a>
           <a href="/changelog">changelog</a>
+          <a href="/skill">skill</a>
           <a href="https://github.com/tomperi/brisk">source</a>
           <a href="/auth/login" id="signin" hidden>sign in</a>
           <span class="whoami" id="whoami" hidden>
@@ -133,12 +134,35 @@
         </li>
       </ol>
 
+      <!-- Comments that tag the signed-in member; only when the comments plugin has an inbox. -->
+      <section id="mentions-section" hidden>
+        <div class="sites-head">
+          <h2 id="mentions-count"></h2>
+        </div>
+        <ul class="site-list mention-list" id="mention-list"></ul>
+      </section>
+
       <section id="sites-section" hidden>
         <div class="sites-head">
           <h2 id="site-count"></h2>
-          <input id="filter" type="search" placeholder="filter… ( / )" autocomplete="off" />
+          <div id="label-filter" class="label-filter" hidden></div>
+          <input
+            id="filter"
+            type="search"
+            placeholder="name or deployer… ( / )"
+            autocomplete="off"
+          />
         </div>
         <ul class="site-list" id="site-list"></ul>
+      </section>
+
+      <section id="people-section" hidden>
+        <div class="sites-head">
+          <h2 id="people-count">people</h2>
+          <input id="people-filter" type="search" placeholder="find someone…" autocomplete="off" />
+        </div>
+        <ul class="site-list people-list" id="people-list"></ul>
+        <button type="button" class="copy more" id="people-more" hidden></button>
       </section>
 
       <footer>
@@ -146,6 +170,8 @@
         <a href="/docs">docs</a>
         <a href="/host">hosting</a>
         <a href="/changelog">changelog</a>
+        <a href="/skill">skill</a>
+        <a href="/llms.txt">llms.txt</a>
         <a href="https://shopify.engineering/quick">inspired by Shopify's Quick</a>
       </footer>
     </main>

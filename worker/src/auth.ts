@@ -3,6 +3,7 @@ import { Hono } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { sign, verify } from 'hono/jwt';
 import type { AppEnv, Env, User } from './env';
+import { siteFromHost } from './sites';
 
 const SESSION_COOKIE = 'brisk_session';
 const STATE_COOKIE = 'brisk_oauth_state';
@@ -61,6 +62,44 @@ function visitorAllowed(method: string, pathname: string): boolean {
   if (pathname.startsWith('/api/') || pathname.startsWith('/files/')) return false;
   if (pathname.startsWith('/auth/') || pathname.startsWith('/_plugins/')) return false;
   return true; // static site files, dashboard assets, /brisk.js, /docs
+}
+
+/** Pages served with no login, private instance or not: they hold only this
+ *  repo's docs and the dashboard shell, so anyone can install the skill before
+ *  signing in — agents can't complete OAuth at all. The shell assets are the
+ *  ones /skill loads. app.ts serves them from the worker's own assets by
+ *  explicit route, so no deployed site can publish a file under one of these
+ *  names to the world. */
+export const OPEN_PAGES: ReadonlySet<string> = new Set([
+  '/llms.txt',
+  '/skill',
+  '/skill.md',
+  '/sdk.md',
+  '/app.css',
+  '/header.js',
+  '/brisk.js',
+  '/favicon.svg',
+]);
+
+/** The open pages a deployed `home` site may ship its own copy of. Whoever can
+ *  already read that site's files keeps getting them; only a request let in
+ *  solely as an open page gets the platform's copy instead. */
+export const SHELL_ASSETS: ReadonlySet<string> = new Set([
+  '/app.css',
+  '/header.js',
+  '/brisk.js',
+  '/favicon.svg',
+]);
+
+export const inOnlyAsOpenPage = (c: Context<AppEnv>): boolean =>
+  isVisitor(c.var.user) && c.env.VISIBILITY !== 'public';
+
+/** The bare host only, judged from the Host and never from x-brisk-site:
+ *  `foo.<BASE_HOST>/llms.txt` is that site's own file and stays a member's. */
+function openPage(c: Context<AppEnv>): boolean {
+  if (c.req.method !== 'GET' && c.req.method !== 'HEAD') return false;
+  const url = new URL(c.req.url);
+  return OPEN_PAGES.has(url.pathname) && siteFromHost(url.host, c.env.BASE_HOST) === null;
 }
 
 const apexHost = (c: Context<AppEnv>): string => c.env.BASE_HOST || new URL(c.req.url).host;
@@ -390,8 +429,8 @@ export function auth(): MiddlewareHandler<AppEnv> {
     }
 
     if (
-      c.env.VISIBILITY === 'public' &&
-      visitorAllowed(c.req.method, new URL(c.req.url).pathname)
+      openPage(c) ||
+      (c.env.VISIBILITY === 'public' && visitorAllowed(c.req.method, new URL(c.req.url).pathname))
     ) {
       c.set('user', VISITOR);
       return next();

@@ -6,11 +6,15 @@ import {
   authRoutes,
   cliConsent,
   cliMint,
+  inOnlyAsOpenPage,
   isVisitor,
+  OPEN_PAGES,
   publicScheme,
+  SHELL_ASSETS,
   type SchemeSource,
 } from './auth';
-import { DocStore } from './docs';
+import { DocStore, isValidDocId } from './docs';
+import { MAX_DESCRIPTION, SuggestNotConfiguredError, suggestLabels } from './suggest';
 import { contentType } from './mime';
 import {
   deleteSite,
@@ -19,16 +23,22 @@ import {
   getSite,
   isValidSiteName,
   listFiles,
+  listLabels,
   listSites,
+  parseLabels,
   serveSite,
+  siteFromHost,
   sitePlugins,
   type DeployFile,
 } from './sites';
 import type { AppEnv, Env } from './env';
+import { version } from '../package.json';
 import type { DbEvent, Platform } from './platform/types';
+import { notModified, parseRange, serveStored } from './range';
 import { PLUGINS } from './plugins';
 import { resolveEnabled, withMandatory } from './plugins/resolve';
 import { registerPluginRoutes } from './plugins/routes';
+import { recordUser, searchUsers, UserSearchError } from './users';
 import { injectWidgets } from './plugins/inject';
 import { PLUGIN_COLLECTION_PREFIX, type Plugin } from './plugins/types';
 
@@ -60,21 +70,18 @@ function parseRequestedPlugins(header: string | undefined): Record<string, boole
   }
 }
 
-/**
- * `foo.brisk.example.com` → `foo`. `foo.localhost` always works too, whatever
- * BASE_HOST says — local dev shouldn't depend on production config.
- */
-export function siteFromHost(host: string, baseHost = ''): string | null {
-  const bare = host.split(':')[0]!.toLowerCase();
-  const bases = [...new Set([baseHost.split(':')[0]!.toLowerCase(), 'localhost'])].filter(Boolean);
-  for (const base of bases) {
-    if (bare === base) return null;
-    if (bare.endsWith(`.${base}`)) {
-      const label = bare.slice(0, -(base.length + 1));
-      return label.includes('.') ? null : label;
-    }
+/** The site's labels, sent as an x-brisk-labels JSON array. Unlike plugins, a
+ *  bad value fails the deploy: labels are typed by people, and silently dropping
+ *  a typo would hide it. No header = `undefined` = keep the current labels. */
+function requestedLabels(header: string | undefined): { labels?: string[] } | { error: string } {
+  if (header === undefined) return {};
+  let value: unknown;
+  try {
+    value = JSON.parse(header);
+  } catch {
+    return { error: 'x-brisk-labels must be a JSON array of strings' };
   }
-  return null;
+  return parseLabels(value);
 }
 
 /**
@@ -145,6 +152,19 @@ export function createApp(
 ): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
 
+  // The CLI compares this with its own version and says when to update. Set on
+  // the final response so early returns, raw Responses and cache hits carry it.
+  app.use('/api/*', async (c, next) => {
+    await next();
+    if (c.res.status === 101) return;
+    try {
+      c.res.headers.set('x-brisk-version', version);
+    } catch {
+      c.res = new Response(c.res.body, c.res);
+      c.res.headers.set('x-brisk-version', version);
+    }
+  });
+
   // Inject the platform first so every route — including the mounted auth
   // routes — can reach storage/db/rooms/cache via c.var.platform.
   app.use('*', async (c, next) => {
@@ -179,27 +199,48 @@ export function createApp(
 
   app.use('*', auth());
 
-  // Static pages: answer a matching If-None-Match with 304, and compress the
-  // rest. Sites are re-validated on every load (cache-control: no-cache), so
-  // without the 304 every visit re-downloads every file; nothing in front of
-  // the Node server compresses either. The API, auth and websocket routes are
-  // left alone.
-  const staticOnly =
-    (mw: MiddlewareHandler<AppEnv>): MiddlewareHandler<AppEnv> =>
-    async (c, next) => {
-      const path = new URL(c.req.url).pathname;
-      if (path.startsWith('/api/') || path.startsWith('/auth/')) return next();
-      return mw(c, next);
-    };
-  // Order matters: notModified wraps varyEncoding, which wraps compress, so the
-  // Vary header is on the response (and copied onto a 304) whatever encoding won.
-  app.use('*', staticOnly(notModified));
-  app.use('*', staticOnly(varyEncoding));
-  app.use('*', staticOnly(compress()));
+  app.use('*', async (c, next) => {
+    c.var.platform.waitUntil(
+      recordUser(c.var.platform.db, c.var.user).catch((err: unknown) =>
+        console.error('[brisk] could not record user (is migration 0006 applied?):', err),
+      ),
+    );
+    return next();
+  });
+
+  // Static pages: compress them. Nothing in front of the Node server compresses
+  // (internal ALB). The API, auth and websocket routes are left alone, and so is
+  // a Range request: its 206 slice counts bytes of the uncompressed file.
+  const gzip = compress();
+  app.use('*', async (c, next) => {
+    const path = new URL(c.req.url).pathname;
+    if (path.startsWith('/api/') || path.startsWith('/auth/')) return next();
+    // varyEncoding wraps compress, so the Vary header is on the response (and
+    // on a 304) whatever encoding won.
+    return varyEncoding(c, async () => {
+      await (c.req.header('range') ? next() : gzip(c, next));
+    });
+  });
 
   // ---- identity ----------------------------------------------------------
 
   app.get('/api/me', (c) => c.json(c.var.user));
+
+  app.get('/api/users', async (c) => {
+    const limit = c.req.query('limit');
+    try {
+      return c.json(
+        await searchUsers(c.var.platform.db, {
+          q: c.req.query('q'),
+          cursor: c.req.query('cursor'),
+          limit: limit === undefined ? undefined : Number(limit),
+        }),
+      );
+    } catch (err) {
+      if (err instanceof UserSearchError) return c.json({ error: err.message }, 400);
+      throw err;
+    }
+  });
 
   // Behind the auth gate on purpose: `brisk login` needs the user resolved.
   // GET confirms (consent page for browser sessions); POST mints the token.
@@ -271,6 +312,26 @@ export function createApp(
     return c.json(doc);
   });
 
+  // Upsert under a caller-chosen id: a full replace, unlike PATCH's merge.
+  app.put('/api/db/:collection/:id', async (c) => {
+    const collection = c.req.param('collection');
+    if (isPluginCollection(collection)) return reservedCollection(c);
+    const id = c.req.param('id');
+    if (!isValidDocId(id)) return c.json({ error: 'invalid id' }, 400);
+    const fields = await c.req.json<unknown>().catch(() => null);
+    if (!fields || typeof fields !== 'object' || Array.isArray(fields)) {
+      return c.json({ error: 'body must be a JSON object' }, 400);
+    }
+    const { doc, created } = await new DocStore(c.var.platform.db).set(
+      c.var.site,
+      collection,
+      id,
+      fields as Record<string, unknown>,
+    );
+    publish(c, c.var.site, { collection, event: created ? 'create' : 'update', doc });
+    return c.json(doc, created ? 201 : 200);
+  });
+
   app.delete('/api/db/:collection/:id', async (c) => {
     const collection = c.req.param('collection');
     if (isPluginCollection(collection)) return reservedCollection(c);
@@ -310,18 +371,20 @@ export function createApp(
 
   app.get('/files/:site/:id/:name', async (c) => {
     const { site, id, name } = c.req.param();
-    const object = await c.var.platform.storage.get(`uploads/${site}/${id}/${name}`);
-    if (!object) return c.notFound();
-    const headers = new Headers();
-    if (object.contentType) headers.set('content-type', object.contentType);
-    headers.set('etag', object.etag);
-    headers.set('cache-control', 'public, max-age=31536000, immutable');
+    const res = await serveStored(
+      c.var.platform.storage,
+      `uploads/${site}/${id}/${name}`,
+      c.req.raw.headers,
+      (stored) => stored,
+    );
+    if (!res) return c.notFound();
+    res.headers.set('cache-control', 'public, max-age=31536000, immutable');
     // Uploads carry a client-supplied Content-Type and are served from the apex
     // origin. Never let one render inline as a document: don't sniff, and force
     // a download. Subresource use (<img>, <script src>) is unaffected.
-    headers.set('x-content-type-options', 'nosniff');
-    headers.set('content-disposition', 'attachment');
-    return new Response(object.body, { headers });
+    res.headers.set('x-content-type-options', 'nosniff');
+    res.headers.set('content-disposition', 'attachment');
+    return res;
   });
 
   // ---- ai ----------------------------------------------------------------
@@ -360,6 +423,23 @@ export function createApp(
     return res!; // build() never returns null here
   });
 
+  app.get('/api/labels', async (c) => c.json({ labels: await listLabels(c.var.platform) }));
+
+  app.get('/api/labels/suggested', async (c) => {
+    const description = (c.req.query('description') ?? '').trim();
+    if (!description) return c.json({ error: 'pass ?description=<what the site is>' }, 400);
+    if (description.length > MAX_DESCRIPTION) {
+      return c.json({ error: `description is over ${MAX_DESCRIPTION} characters` }, 400);
+    }
+    try {
+      const labels = await suggestLabels(c.env, description, await listLabels(c.var.platform));
+      return c.json({ labels, match: labels.length > 0 });
+    } catch (err) {
+      if (err instanceof SuggestNotConfiguredError) return c.json({ error: err.message }, 501);
+      return c.json({ error: (err as Error).message }, 502);
+    }
+  });
+
   app.get('/api/sites/:name', async (c) => {
     const site = await getSite(c.var.platform, c.req.param('name'));
     return site
@@ -394,6 +474,8 @@ export function createApp(
       .map((file) => ({ path: file.name.replace(/^\/+/, ''), file }))
       .filter(({ path }) => path && !path.split('/').includes('..'));
     if (!files.length) return c.json({ error: 'no files in form field "files"' }, 400);
+    const labelled = requestedLabels(c.req.header('x-brisk-labels'));
+    if ('error' in labelled) return c.json({ error: labelled.error }, 400);
     if (files.length > MAX_DEPLOY_FILES) {
       return c.json({ error: `too many files (max ${MAX_DEPLOY_FILES})` }, 400);
     }
@@ -430,6 +512,7 @@ export function createApp(
       who,
       c.env.DEPLOY_HISTORY === 'on',
       enabled,
+      labelled.labels,
     );
     return c.json({ ...info, url: siteUrl(c, site) });
   });
@@ -457,27 +540,34 @@ export function createApp(
 
   // ---- static serving ----------------------------------------------------
 
-  const serveSiteFor = (c: Context<AppEnv>, site: string, path: string): Promise<Response | null> =>
-    visitorCached(
-      c,
-      async () => {
-        const res = await serveSite(c.var.platform, site, path);
-        // Members get widgets; visitors (edge-cached, signed-out) never do — the
-        // widget is behind auth, and comments are internal review tooling.
-        if (!res || isVisitor(c.var.user)) return res;
-        // A legacy site (plugins column NULL) never had a set resolved; fall back
-        // to the registry defaults so default-on plugins appear without a
-        // re-deploy. An explicit stored [] (opt-out) is respected as-is.
-        const stored =
-          (await sitePlugins(c.var.platform, site)).plugins ?? resolveEnabled(plugins, {});
-        // Fold in any (now-)mandatory plugin the stored set predates, so
-        // "mandatory is always on" holds without a redeploy.
-        const enabled = withMandatory(plugins, stored);
-        return injectWidgets(res, plugins, enabled, site);
-      },
-      300,
-      site,
-    );
+  const serveSiteFor = async (
+    c: Context<AppEnv>,
+    site: string,
+    path: string,
+  ): Promise<Response | null> => {
+    const build = async (): Promise<Response | null> => {
+      const res = await serveSite(c.var.platform, site, path, c.req.raw.headers);
+      // Members get widgets; visitors (edge-cached, signed-out) never do — the
+      // widget is behind auth, and comments are internal review tooling.
+      if (!res || isVisitor(c.var.user)) return res;
+      // A legacy site (plugins column NULL) never had a set resolved; fall back
+      // to the registry defaults so default-on plugins appear without a
+      // re-deploy. An explicit stored [] (opt-out) is respected as-is.
+      const stored =
+        (await sitePlugins(c.var.platform, site)).plugins ?? resolveEnabled(plugins, {});
+      // Fold in any (now-)mandatory plugin the stored set predates, so
+      // "mandatory is always on" holds without a redeploy.
+      const enabled = withMandatory(plugins, stored);
+      return injectWidgets(res, plugins, enabled, site);
+    };
+    // The visitor cache holds whole files under a key that ignores Range, so a
+    // slice must neither be stored there (it would be served as the full file)
+    // nor answered from it. A seek goes to storage, uncached.
+    const res = parseRange(c.req.header('range'))
+      ? await build()
+      : await visitorCached(c, build, 300, site);
+    return res && notModified(c.req.raw.headers, res);
+  };
 
   // Plugin widget bundles: authed (see visitorAllowed), served from worker
   // assets at /plugins/<id>/widget.js — the one fixed name the widget builder
@@ -500,6 +590,21 @@ export function createApp(
     return notFoundPage(site, path, exists, `/s/${site}/`);
   });
   app.get('/s/:site', (c) => c.redirect(`/s/${c.req.param('site')}/`));
+
+  // The open pages (OPEN_PAGES in auth.ts) are readable with no login, so they
+  // come from the worker's own assets and never from a deployed site: through
+  // the catch-all, a site named `home` could publish a file under one of these
+  // names — or its `.html` twin — to the whole internet, and the visitor cache
+  // would keep serving it after the site was deleted. Apex only; on a site's
+  // own host the path falls through to that site's file, for members.
+  for (const path of OPEN_PAGES) {
+    app.get(path, async (c, next) => {
+      if (siteFromHost(new URL(c.req.url).host, c.env.BASE_HOST) !== null) return next();
+      if (SHELL_ASSETS.has(path) && !inOnlyAsOpenPage(c)) return next();
+      const asset = await c.var.platform.assets.fetch(path);
+      return asset.ok ? securedAsset(asset) : c.notFound();
+    });
+  }
 
   // Everything else: serve the request's site. The dashboard ships as worker
   // assets and acts as the default `home` site until someone deploys over it.
@@ -573,21 +678,11 @@ function escapeHtml(s: string): string {
   return s.replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 }
 
-/** Strip quotes and the weak prefix, so `W/"a"`, `"a"` and `a` all compare equal. */
-const opaqueTag = (t: string): string => t.trim().replace(/^W\//, '').replace(/^"|"$/g, '');
-
-/**
- * The entity-tags in an If-None-Match list. A quoted tag may contain commas, so
- * split on quoted tokens rather than on every comma.
- */
-const listedTags = (header: string): string[] =>
-  header.match(/(?:W\/)?"[^"]*"|[^\s,]+/g)?.map(opaqueTag) ?? [];
-
 /**
  * Site responses vary by Accept-Encoding once compression can pick gzip, so a
  * shared cache must not hand a gzip body to a client that asked for identity.
  * Set on every static response the compressor could transform (any status,
- * including 404 pages), compressed or not, and kept on 304 by notModified.
+ * including 404 pages and 304s), compressed or not.
  */
 const varyEncoding: MiddlewareHandler<AppEnv> = async (c, next) => {
   await next();
@@ -603,35 +698,4 @@ const varyEncoding: MiddlewareHandler<AppEnv> = async (c, next) => {
     c.res = undefined;
     c.res = res;
   }
-};
-
-/**
- * Turn a 200 GET into a body-less 304 when the request's If-None-Match names
- * the response's etag. Compared weakly: a compressed and a plain copy of the
- * same file share one etag.
- */
-const notModified: MiddlewareHandler<AppEnv> = async (c, next) => {
-  await next();
-  if ((c.req.method !== 'GET' && c.req.method !== 'HEAD') || c.res.status !== 200) return;
-  const etag = c.res.headers.get('etag');
-  const inm = c.req.header('if-none-match');
-  if (!etag || !inm) return;
-  const want = opaqueTag(etag);
-  // `*` matches only as the whole header; a quoted "*" is an ordinary tag.
-  if (inm.trim() !== '*' && !listedTags(inm).includes(want)) return;
-  const headers = new Headers();
-  for (const k of [
-    'etag',
-    'cache-control',
-    'vary',
-    'last-modified',
-    'content-location',
-    'expires',
-  ]) {
-    const v = c.res.headers.get(k);
-    if (v) headers.set(k, v);
-  }
-  await c.res.body?.cancel();
-  c.res = undefined;
-  c.res = new Response(null, { status: 304, headers });
 };
