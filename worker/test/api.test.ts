@@ -1,9 +1,10 @@
 import { SELF, createExecutionContext, env, waitOnExecutionContext } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
-import { createApp, siteFromHost, siteUrl } from '../src/app';
-import { isValidSiteName, listDeploys } from '../src/sites';
+import { createApp, siteUrl } from '../src/app';
+import { isValidSiteName, listDeploys, siteFromHost } from '../src/sites';
 import { buildCloudflarePlatform } from '../src/platform/cloudflare/platform';
-import { runUploadLimitParity } from './parity/suite';
+import { version } from '../package.json';
+import { runServingParity, runUploadLimitParity } from './parity/suite';
 
 const HOST = 'http://localhost';
 
@@ -141,6 +142,10 @@ describe('site urls', () => {
       'http://foo.brisk.acme.internal/',
     );
     expect(conn('http://brisk.home.arpa/api/sites', '')).toBe('http://brisk.home.arpa/s/foo/');
+
+    // ...but a request that genuinely arrived over TLS is not a guess at all,
+    // so the host heuristic never gets to overrule it.
+    expect(conn('https://10.0.0.5:8443/api/sites', '')).toBe('https://10.0.0.5:8443/s/foo/');
   });
 
   it('judges the host the link names, not the one the request arrived on', () => {
@@ -256,6 +261,25 @@ describe('deploy and serve', () => {
     );
     expect(missing.status).toBe(404);
     expect(varyTokens(missing)).toContain('accept-encoding');
+  });
+
+  it('does not compress a Range slice, whose byte offsets are of the plain file', async () => {
+    const body = `window.R = "${'r'.repeat(20_000)}";`;
+    await SELF.fetch(`${HOST}/api/deploy/ranged`, {
+      method: 'POST',
+      body: deployForm({ 'index.html': '<h1>hi</h1>', 'data.js': body }),
+    });
+    const res = await app.fetch(
+      new Request('http://ranged.localhost/data.js', {
+        headers: { 'accept-encoding': 'gzip', range: 'bytes=0-4999' },
+      }),
+      env,
+      createExecutionContext(),
+    );
+    expect(res.status).toBe(206);
+    expect(res.headers.get('content-encoding')).toBeNull();
+    expect(res.headers.get('content-range')).toBe(`bytes 0-4999/${body.length}`);
+    expect(await res.text()).toBe(body.slice(0, 5000));
   });
 
   it('parses If-None-Match lists and wildcards strictly', async () => {
@@ -524,6 +548,20 @@ describe('site ownership', () => {
     expect(await ownerOf('attributed')).toBe('alice');
   });
 
+  it('carries both deploy labels on the list endpoint the dashboard reads', async () => {
+    // The dashboard's filter matches site.owner and site.updatedBy client-side,
+    // and it reads the list, not /api/sites/:name. A forced overwrite splits the
+    // two, and typing either name has to keep finding the site.
+    expect((await deployAs('ownerlisted', 'alice')).status).toBe(200);
+    expect((await deployAs('ownerlisted', 'bob', true)).status).toBe(200);
+    const { sites } = await (
+      await SELF.fetch(`${HOST}/api/sites`)
+    ).json<{ sites: { name: string; owner: string | null; updatedBy: string | null }[] }>();
+    const row = sites.find((s) => s.name === 'ownerlisted');
+    expect(row?.owner).toBe('alice');
+    expect(row?.updatedBy).toBe('bob');
+  });
+
   it('records the deployer as owner and guards overwrites by others', async () => {
     // alice claims the site — she becomes its owner.
     expect((await deployAs('own', 'alice')).status).toBe(200);
@@ -556,6 +594,117 @@ describe('site ownership', () => {
     // Anyone may deploy over it, and a plain update never auto-claims it.
     expect((await deployAs('legacy', 'bob')).status).toBe(200);
     expect(await ownerOf('legacy')).toBeNull();
+  });
+});
+
+describe('version header', () => {
+  it('tells API clients which Brisk the instance runs', async () => {
+    const res = await SELF.fetch(`${HOST}/api/sites`);
+    expect(res.headers.get('x-brisk-version')).toBe(version);
+  });
+
+  it('is on early errors, unknown routes and raw file responses too', async () => {
+    await SELF.fetch(`${HOST}/api/deploy/versioned`, {
+      method: 'POST',
+      body: deployForm({ 'index.html': 'x' }),
+    });
+    const responses = [
+      await SELF.fetch(`${HOST}/api/me`, { headers: { 'x-brisk-site': 'INVALID!' } }),
+      await SELF.fetch(`${HOST}/api/no-such-route`),
+      await SELF.fetch(`${HOST}/api/sites/versioned/raw/index.html`),
+    ];
+    expect(responses.map((r) => r.status)).toEqual([400, 404, 200]);
+    for (const r of responses) expect(r.headers.get('x-brisk-version')).toBe(version);
+  });
+});
+
+describe('site labels', () => {
+  const deploy = (name: string, labels?: string) =>
+    SELF.fetch(`${HOST}/api/deploy/${name}`, {
+      method: 'POST',
+      body: deployForm({ 'index.html': 'x' }),
+      headers: labels === undefined ? {} : { 'x-brisk-labels': labels },
+    });
+  const labelsOf = async (name: string): Promise<string[]> =>
+    (await (await SELF.fetch(`${HOST}/api/sites/${name}`)).json<{ labels: string[] }>()).labels;
+
+  it('normalizes and dedupes labels, and lists them with the site', async () => {
+    const res = await deploy('tagged', JSON.stringify(['Launch Kit', 'launch_kit', ' Marketing ']));
+    expect(res.status).toBe(200);
+    expect((await res.json<{ labels: string[] }>()).labels).toEqual(['launch-kit', 'marketing']);
+
+    const { sites } = await (
+      await SELF.fetch(`${HOST}/api/sites`)
+    ).json<{
+      sites: { name: string; labels: string[] }[];
+    }>();
+    expect(sites.find((s) => s.name === 'tagged')?.labels).toEqual(['launch-kit', 'marketing']);
+  });
+
+  it('keeps labels when a deploy sends none, and clears them on an explicit []', async () => {
+    await deploy('kept', JSON.stringify(['dashboard']));
+    // A drag-and-drop or an older CLI says nothing about labels.
+    expect((await deploy('kept')).status).toBe(200);
+    expect(await labelsOf('kept')).toEqual(['dashboard']);
+
+    await deploy('kept', JSON.stringify(['dashboard', 'marketing']));
+    expect(await labelsOf('kept')).toEqual(['dashboard', 'marketing']);
+
+    await deploy('kept', '[]');
+    expect(await labelsOf('kept')).toEqual([]);
+  });
+
+  it('reports [] for a site deployed without ever sending labels', async () => {
+    await deploy('unlabelled');
+    expect(await labelsOf('unlabelled')).toEqual([]);
+  });
+
+  it('rejects bad labels with a 400 and leaves the site untouched', async () => {
+    await deploy('strict', JSON.stringify(['ok']));
+    const cases = [
+      JSON.stringify(['a', 'b', 'c', 'd', 'e', 'f']), // too many
+      JSON.stringify(['emoji 🚀']),
+      JSON.stringify(['x'.repeat(25)]),
+      JSON.stringify(['  ']), // empty once normalized
+      JSON.stringify('dashboard'), // not an array
+      JSON.stringify([1]),
+      'dashboard,marketing', // not JSON
+    ];
+    for (const labels of cases) {
+      const res = await deploy('strict', labels);
+      expect(res.status, labels).toBe(400);
+    }
+    expect(await labelsOf('strict')).toEqual(['ok']);
+  });
+
+  it('counts each label across sites, most used first', async () => {
+    const counted = async () =>
+      (
+        await (
+          await SELF.fetch(`${HOST}/api/labels`)
+        ).json<{
+          labels: { label: string; sites: number }[];
+        }>()
+      ).labels.filter((l) => l.label.startsWith('tally-'));
+
+    await deploy('tally-1', JSON.stringify(['tally-b', 'tally-a']));
+    await deploy('tally-2', JSON.stringify(['tally-a']));
+    await deploy('tally-3', JSON.stringify(['tally-a', 'tally-c']));
+    expect(await counted()).toEqual([
+      { label: 'tally-a', sites: 3 },
+      { label: 'tally-b', sites: 1 },
+      { label: 'tally-c', sites: 1 },
+    ]);
+
+    await deploy('tally-3', '[]');
+    await SELF.fetch(`${HOST}/api/sites/tally-1`, { method: 'DELETE' });
+    expect(await counted()).toEqual([{ label: 'tally-a', sites: 1 }]);
+  });
+
+  it('allows exactly five once duplicates collapse', async () => {
+    const res = await deploy('five', JSON.stringify(['a', 'b', 'c', 'd', 'e', 'A', 'e ']));
+    expect(res.status).toBe(200);
+    expect(await labelsOf('five')).toEqual(['a', 'b', 'c', 'd', 'e']);
   });
 });
 
@@ -620,6 +769,74 @@ describe('database', () => {
     expect((await res.json<{ docs: unknown[] }>()).docs).toHaveLength(1);
   });
 
+  describe('PUT (upsert under a chosen id)', () => {
+    const put = (path: string, body: unknown, h: Record<string, string> = headers) =>
+      SELF.fetch(`${HOST}/api/db/${path}`, {
+        method: 'PUT',
+        headers: h,
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+      });
+
+    it('creates with 201, then fully replaces with 200 and keeps createdAt', async () => {
+      const id = 'v-mw5daksa-cve-2026-116779';
+      const first = await put(`reports/${id}`, { title: 'one', severity: 'high', id: 'forged' });
+      expect(first.status).toBe(201);
+      const created = await first.json<Record<string, unknown>>();
+      expect(created).toMatchObject({ id, title: 'one', severity: 'high' });
+      expect(created.updatedAt).toBe(created.createdAt);
+
+      const second = await put(`reports/${id}`, { title: 'two' });
+      expect(second.status).toBe(200);
+      const replaced = await second.json<Record<string, unknown>>();
+      expect(replaced).toMatchObject({ id, title: 'two', createdAt: created.createdAt });
+      expect(replaced).not.toHaveProperty('severity');
+      expect((replaced.updatedAt as string) > (created.updatedAt as string)).toBe(true);
+
+      const third = await (
+        await put(`reports/${id}`, { title: 'three' })
+      ).json<{
+        updatedAt: string;
+      }>();
+      expect(third.updatedAt > (replaced.updatedAt as string)).toBe(true);
+
+      const got = await (
+        await SELF.fetch(`${HOST}/api/db/reports/${id}`, { headers })
+      ).json<Record<string, unknown>>();
+      expect(got).toEqual(third);
+    });
+
+    it('accepts dotted, coloned and month ids', async () => {
+      for (const id of ['2026-11', 'months', 'a.b:c_d-e']) {
+        expect((await put(`idx/${encodeURIComponent(id)}`, { ok: true })).status).toBe(201);
+      }
+    });
+
+    it('rejects bad ids and non-object bodies', async () => {
+      for (const id of ['-lead', '.hidden', 'has%20space', 'x'.repeat(201), 'slash%2Fid']) {
+        expect((await put(`idx/${id}`, { ok: true })).status).toBe(400);
+      }
+      expect((await put('idx/ok', [1, 2])).status).toBe(400);
+      expect((await put('idx/ok', 'null')).status).toBe(400);
+      expect((await put('idx/ok', 'not json')).status).toBe(400);
+    });
+
+    it('refuses reserved plugin collections', async () => {
+      expect((await put('_plugin:comments/x', { createdBy: 'spoofed' })).status).toBe(403);
+    });
+
+    it('namespaces the doc by the x-brisk-site header', async () => {
+      const mine = { ...headers, 'x-brisk-site': 'put-a' };
+      const theirs = { ...headers, 'x-brisk-site': 'put-b' };
+      expect((await put('notes/shared-id', { owner: 'a' }, mine)).status).toBe(201);
+      // Same collection and id on another site is a separate doc, not a replace.
+      expect((await put('notes/shared-id', { owner: 'b' }, theirs)).status).toBe(201);
+      const a = await (
+        await SELF.fetch(`${HOST}/api/db/notes/shared-id`, { headers: mine })
+      ).json<{ owner: string }>();
+      expect(a.owner).toBe('a');
+    });
+  });
+
   it('rejects malformed x-brisk-site headers', async () => {
     const res = await SELF.fetch(`${HOST}/api/db/notes`, {
       headers: { 'x-brisk-site': 'home/../sneaky' },
@@ -646,6 +863,9 @@ describe('file uploads', () => {
   });
 });
 
+// The same range assertions the Node assembly runs, here against R2.
+runServingParity((path, init) => SELF.fetch(`${HOST}${path}`, init));
+
 describe('ai', () => {
   it('explains itself when no provider is configured', async () => {
     const res = await SELF.fetch(`${HOST}/api/ai/chat`, {
@@ -654,5 +874,201 @@ describe('ai', () => {
       body: JSON.stringify({ messages: [{ role: 'user', content: 'hi' }] }),
     });
     expect(res.status).toBe(501);
+  });
+});
+
+describe('content-type response headers', () => {
+  it('serves each file with the Content-Type its extension implies', async () => {
+    // deployForm hardcodes text/html on every File, but deploySite always
+    // derives the stored Content-Type from the path extension — so the served
+    // header must match contentType(), not the form's File.type.
+    await SELF.fetch(`${HOST}/api/deploy/mimes`, {
+      method: 'POST',
+      body: deployForm({
+        'index.html': '<h1>hi</h1>',
+        'about.html': '<h1>about</h1>',
+        'style.css': 'body{color:red}',
+        'app.js': 'console.log(1)',
+        'logo.svg': '<svg></svg>',
+        'legacy.htm': '<h1>legacy</h1>',
+      }),
+    });
+
+    const cases: [string, string][] = [
+      ['/s/mimes/', 'text/html; charset=utf-8'],
+      ['/s/mimes/index.html', 'text/html; charset=utf-8'],
+      ['/s/mimes/legacy.htm', 'text/html; charset=utf-8'],
+      ['/s/mimes/style.css', 'text/css; charset=utf-8'],
+      ['/s/mimes/app.js', 'text/javascript; charset=utf-8'],
+      ['/s/mimes/logo.svg', 'image/svg+xml'],
+    ];
+    for (const [path, type] of cases) {
+      const res = await SELF.fetch(`${HOST}${path}`);
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe(type);
+    }
+
+    // extensionless resolution still lands on about.html as text/html
+    const about = await SELF.fetch(`${HOST}/s/mimes/about`);
+    expect(about.status).toBe(200);
+    expect(about.headers.get('content-type')).toBe('text/html; charset=utf-8');
+    expect(stripWidgets(await about.text())).toBe('<h1>about</h1>');
+
+    // raw endpoint serves the exact file with its content-type
+    const raw = await SELF.fetch(`${HOST}/api/sites/mimes/raw/style.css`);
+    expect(raw.status).toBe(200);
+    expect(raw.headers.get('content-type')).toBe('text/css; charset=utf-8');
+    expect(await raw.text()).toBe('body{color:red}');
+  });
+
+  it('round-trips an upload Content-Type and keeps its safety headers', async () => {
+    const form = new FormData();
+    form.append('files', new File(['png-bytes'], 'pic.png', { type: 'image/png' }));
+    const res = await SELF.fetch(`${HOST}/api/fs/upload`, {
+      method: 'POST',
+      headers: { 'x-brisk-site': 'mime-uploads' },
+      body: form,
+    });
+    const { files } = await res.json<{ files: { url: string }[] }>();
+
+    const served = await SELF.fetch(`${HOST}${files[0]!.url}`);
+    expect(served.status).toBe(200);
+    expect(served.headers.get('content-type')).toBe('image/png');
+    // The refactor must preserve the download-safety headers on apex uploads.
+    expect(served.headers.get('content-disposition')).toBe('attachment');
+    expect(served.headers.get('x-content-type-options')).toBe('nosniff');
+  });
+});
+
+describe('realtime websocket', () => {
+  // A socket wrapper with a queue + a next() that rejects on timeout, so a
+  // missing message fails the test fast instead of hanging the whole suite.
+  async function openSocket(site: string) {
+    const res = await SELF.fetch(`${HOST}/api/ws?site=${site}`, {
+      headers: { Upgrade: 'websocket' },
+    });
+    expect(res.status).toBe(101);
+    const ws = res.webSocket!;
+    const queue: unknown[] = [];
+    let wake: (() => void) | null = null;
+    ws.addEventListener('message', (e: MessageEvent) => {
+      queue.push(JSON.parse(e.data as string));
+      wake?.();
+    });
+    ws.accept();
+    const next = (timeoutMs = 2000): Promise<any> =>
+      new Promise((resolve, reject) => {
+        if (queue.length) return resolve(queue.shift());
+        const timer = setTimeout(() => {
+          wake = null;
+          reject(new Error('timed out waiting for a websocket message'));
+        }, timeoutMs);
+        wake = () => {
+          clearTimeout(timer);
+          wake = null;
+          resolve(queue.shift());
+        };
+      });
+    return { ws, next };
+  }
+
+  it('greets with the authenticated identity and delivers db events to the same site', async () => {
+    const site = 'ws-db';
+    const { ws, next } = await openSocket(site);
+
+    // hello proves identity propagates through rooms.connect (x-brisk-user).
+    const hello = await next();
+    expect(hello.t).toBe('hello');
+    expect(hello.you).toMatchObject({ email: 'dev@localhost', name: 'Dev' });
+
+    ws.send(JSON.stringify({ t: 'db:sub', collection: 'msgs' }));
+
+    // The db POST targets the same room via x-brisk-site (host localhost would
+    // otherwise resolve to 'home'); the site and the socket's ?site must match.
+    const created = await (
+      await SELF.fetch(`${HOST}/api/db/msgs`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-brisk-site': site },
+        body: JSON.stringify({ text: 'over the wire' }),
+      })
+    ).json<{ id: string }>();
+
+    const event = await next();
+    expect(event).toMatchObject({
+      t: 'db',
+      event: 'create',
+      collection: 'msgs',
+      doc: { id: created.id, text: 'over the wire' },
+    });
+
+    const put = (text: string) =>
+      SELF.fetch(`${HOST}/api/db/msgs/chosen`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json', 'x-brisk-site': site },
+        body: JSON.stringify({ text }),
+      });
+    await put('new');
+    expect(await next()).toMatchObject({ event: 'create', doc: { id: 'chosen', text: 'new' } });
+    await put('replaced');
+    expect(await next()).toMatchObject({
+      event: 'update',
+      doc: { id: 'chosen', text: 'replaced' },
+    });
+
+    ws.close();
+  });
+
+  it('pushes a comment made by the comments action to a socket opened with ?site=', async () => {
+    const site = 'ws-comments';
+    await SELF.fetch(`${HOST}/api/deploy/${site}`, {
+      method: 'POST',
+      body: deployForm({ 'index.html': '<h1>x</h1>' }),
+    });
+    const { ws, next } = await openSocket(site);
+    expect((await next()).t).toBe('hello');
+    ws.send(JSON.stringify({ t: 'db:sub', collection: '_plugin:comments' }));
+
+    const res = await SELF.fetch(`${HOST}/api/plugins/comments/actions/create`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ args: { site, text: 'live on every site' } }),
+    });
+    expect(res.status).toBe(200);
+    expect(await next()).toMatchObject({
+      t: 'db',
+      collection: '_plugin:comments',
+      event: 'create',
+      doc: { text: 'live on every site', createdBy: 'Dev' },
+    });
+
+    ws.close();
+  });
+
+  it('relays a channel send with the sender identity to a second socket', async () => {
+    const site = 'ws-chan';
+    const a = await openSocket(site);
+    const b = await openSocket(site);
+    expect((await a.next()).t).toBe('hello');
+    expect((await b.next()).t).toBe('hello');
+
+    // Both join, then drain the presence broadcasts each join triggers so the
+    // queues hold only the channel message we assert on next.
+    a.ws.send(JSON.stringify({ t: 'join', channel: 'lobby' }));
+    expect((await a.next()).t).toBe('presence');
+    b.ws.send(JSON.stringify({ t: 'join', channel: 'lobby' }));
+    expect((await a.next()).t).toBe('presence'); // b's join re-broadcasts to a
+    expect((await b.next()).t).toBe('presence');
+
+    a.ws.send(JSON.stringify({ t: 'send', channel: 'lobby', data: { hi: 1 } }));
+    const msg = await b.next();
+    expect(msg).toMatchObject({
+      t: 'msg',
+      channel: 'lobby',
+      data: { hi: 1 },
+      from: { email: 'dev@localhost' },
+    });
+
+    a.ws.close();
+    b.ws.close();
   });
 });

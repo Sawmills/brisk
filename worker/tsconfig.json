@@ -4,6 +4,7 @@
     "noEmit": true,
     "module": "ESNext",
     "moduleResolution": "Bundler",
+    "resolveJsonModule": true,
     "lib": ["ES2023"],
     "types": ["@cloudflare/workers-types"]
   },
@@ -12,6 +13,9 @@
     "src/platform/node",
     "src/index.node.ts",
     "src/plugins/**/widget.ts",
+    "src/plugins/**/site-comments.ts",
+    "src/plugins/**/old-drafts.ts",
+    "src/plugins/**/room-socket.ts",
     "test/**/*.node.test.ts",
     "vitest.node.config.ts"
   ]

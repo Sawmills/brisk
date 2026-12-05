@@ -330,6 +330,56 @@ describe('widget injection', () => {
     expect(html).toContain('</body></html>');
   });
 
+  it('keeps an entity tag on an injected page, so a reload can be a 304', async () => {
+    await deployHtml('wetag', '<!doctype html><html><body><h1>hi</h1></body></html>');
+    const page = await call('/s/wetag/');
+    const etag = page.headers.get('etag')!;
+    // Weak: it names the stored file plus what was injected, not the bytes sent.
+    expect(etag).toMatch(/^W\/"[^"]+"$/);
+    expect(await page.text()).toContain('/_plugins/echo/widget.js');
+
+    const again = await call('/s/wetag/', { headers: { 'if-none-match': etag } });
+    expect(again.status).toBe(304);
+    expect(again.headers.get('etag')).toBe(etag);
+    expect(await again.text()).toBe('');
+  });
+
+  it('retags a page when the widgets injected into it change', async () => {
+    // One deploy throughout, so the stored file and its etag never change: any
+    // difference in the page's tag comes from the injected widgets alone. This
+    // is the guard on the derived tag — were it blind to them, a member holding
+    // the old page would be told "not modified" about the new one.
+    await deployHtml('wretag', '<!doctype html><html><body><h1>hi</h1></body></html>');
+    const through = async (
+      registry: Plugin[] | undefined,
+      headers: Record<string, string> = {},
+    ) => {
+      const ctx = createExecutionContext();
+      const app = registry ? createApp(cfMake, undefined, registry) : fixtureApp;
+      const res = await app.fetch(new Request('http://localhost/s/wretag/', { headers }), env, ctx);
+      await waitOnExecutionContext(ctx);
+      return res;
+    };
+    const other: Plugin = {
+      id: 'wid',
+      name: 'Wid',
+      description: 'another widget plugin',
+      requirement: 'mandatory',
+      widget: true,
+    };
+
+    const withEcho = (await through(undefined)).headers.get('etag')!;
+    const withOther = (await through([other])).headers.get('etag')!;
+    const bare = (await through([])).headers.get('etag')!;
+    expect(new Set([withEcho, withOther, bare]).size).toBe(3);
+    // With nothing injected the page is the stored file, under the stored tag.
+    expect(bare).not.toMatch(/^W\//);
+
+    const stale = await through([other], { 'if-none-match': withEcho });
+    expect(stale.status).toBe(200);
+    expect(await stale.text()).toContain('/_plugins/wid/widget.js');
+  });
+
   it('falls back to registry defaults on a legacy site (plugins column NULL)', async () => {
     // A site from before the plugins column existed: a live deploy pointer, but
     // plugins NULL. Default-on widgets should still inject without a re-deploy.
@@ -442,7 +492,20 @@ const act = async (name: string, args: Record<string, string>) =>
 // site the comments tests touch is deployed up front (comments is default-on,
 // so a plain deploy enables it).
 beforeAll(async () => {
-  for (const site of ['csite', 'evsite', 'nested', 'frozen', 'dsite', 'rsite', 'xsite', 'hsite']) {
+  for (const site of [
+    'csite',
+    'routesite',
+    'evsite',
+    'nested',
+    'frozen',
+    'dsite',
+    'rsite',
+    'xsite',
+    'hsite',
+    'qsite',
+    'seensite',
+    'rxsite',
+  ]) {
     const form = new FormData();
     form.append('files', new File(['<h1>x</h1>'], 'index.html', { type: 'text/html' }));
     await cc(`/api/deploy/${site}`, { method: 'POST', body: form });
@@ -509,6 +572,27 @@ describe('comments write actions', () => {
       deleted: false,
     });
     expect(result.createdBy).not.toBe('not-me');
+  });
+
+  it('stores the route a comment was saved on, and rejects one that is not a route', async () => {
+    const { result } = await act('create', {
+      site: 'routesite',
+      text: 'home',
+      page: '/a/',
+      route: '',
+    });
+    expect(result).toMatchObject({ page: '/a/', route: '' });
+    const { result: old } = await act('create', { site: 'routesite', text: 'old', page: '/a/' });
+    expect(old).not.toHaveProperty('route');
+    const res = await cc('/api/plugins/comments/actions/create', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ args: { site: 'routesite', text: 'x', page: '/a/#s', route: '#s' } }),
+    });
+    expect(res.status).toBe(400);
+    expect(await res.json<{ error: string }>()).toMatchObject({
+      error: expect.stringContaining('route must be'),
+    });
   });
 
   it('records an append-only event per mutation', async () => {
@@ -611,6 +695,312 @@ describe('comments read actions', () => {
   });
 });
 
+describe('comments seen state', () => {
+  const SITE = 'seensite';
+  type Seen = { id: string; user: string; seen: Record<string, string> };
+  const readSeen = async (email: string) => {
+    const res = await cc(`/api/db/_plugin:comments:seen/${encodeURIComponent(email)}`, {
+      headers: { 'x-brisk-site': SITE },
+    });
+    return res.status === 404 ? null : res.json<Seen>();
+  };
+  const listSeen = async () =>
+    (
+      await (
+        await cc('/api/db/_plugin:comments:seen', { headers: { 'x-brisk-site': SITE } })
+      ).json<{ docs: Seen[] }>()
+    ).docs;
+  const comment = async () => String((await act('create', { site: SITE, text: 'x' })).result.id);
+  const as = (email: string, publish = vi.fn()) => ({
+    platform: buildCloudflarePlatform(env, createExecutionContext()),
+    user: { email, name: email },
+    publish,
+  });
+  const actAs = (email: string, name: 'seen' | 'unseen', id: string) =>
+    comments.actions![name]!.handler(as(email), { site: SITE, id }) as Promise<Seen>;
+
+  it('marks a comment seen for me, readable through the db route, and unseen again', async () => {
+    const id = await comment();
+    const { result } = await act('seen', { site: SITE, id });
+    expect(result).toMatchObject({ user: 'dev@localhost', seen: { [id]: expect.any(String) } });
+    expect((await readSeen('dev@localhost'))!.seen[id]).toBe((result as Seen).seen[id]);
+
+    await act('unseen', { site: SITE, id });
+    expect((await readSeen('dev@localhost'))!.seen[id]).toBe('');
+  });
+
+  it('lists to nothing before anyone reads a thread, then holds my doc under my email', async () => {
+    // The widget's first read: an empty list, never a 404 for a doc not yet made.
+    const fresh = await cc('/api/db/_plugin:comments:seen?limit=500', {
+      headers: { 'x-brisk-site': 'seenfresh' },
+    });
+    expect(fresh.status).toBe(200);
+    expect((await fresh.json<{ docs: Seen[] }>()).docs).toEqual([]);
+
+    const id = await comment();
+    await actAs('List@Example.com', 'seen', id);
+    const mine = (await listSeen()).find((d) => d.id === 'list@example.com');
+    expect(mine?.seen).toHaveProperty(id);
+  });
+
+  it('records an explicit unread for a thread I never opened', async () => {
+    const id = await comment();
+    const doc = await actAs('fresh@example.com', 'unseen', id);
+    expect(doc.seen[id]).toBe('');
+    expect((await readSeen('fresh@example.com'))!.seen[id]).toBe('');
+  });
+
+  it('is idempotent and keeps one doc per person', async () => {
+    const id = await comment();
+    await actAs('idem@example.com', 'seen', id);
+    await actAs('idem@example.com', 'seen', id);
+    expect((await listSeen()).filter((d) => d.user === 'idem@example.com')).toHaveLength(1);
+
+    await actAs('idem@example.com', 'unseen', id);
+    const again = await actAs('idem@example.com', 'unseen', id);
+    expect(again.seen[id]).toBe('');
+    expect((await listSeen()).filter((d) => d.user === 'idem@example.com')).toHaveLength(1);
+  });
+
+  it('keeps each person to their own seen doc', async () => {
+    const id = await comment();
+    await actAs('ana@example.com', 'seen', id);
+    await actAs('bo@example.com', 'seen', id);
+    await actAs('bo@example.com', 'unseen', id);
+    expect((await readSeen('ana@example.com'))!.seen).toHaveProperty(id);
+    expect((await readSeen('bo@example.com'))!.seen[id]).toBe('');
+  });
+
+  it('stamps the session user, never a user named in the args', async () => {
+    const id = await comment();
+    await comments.actions!.seen!.handler(as('real@example.com'), {
+      site: SITE,
+      id,
+      user: 'forged@example.com',
+    });
+    expect(await readSeen('forged@example.com')).toBeNull();
+    expect((await readSeen('real@example.com'))!.seen).toHaveProperty(id);
+  });
+
+  it('rejects an id that is not a top-level comment on the site', async () => {
+    const id = await comment();
+    const { result: r } = await act('reply', { site: SITE, id, text: 'r' });
+    for (const bad of ['nope', String(r.id)]) {
+      const res = await cc('/api/plugins/comments/actions/seen', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ args: { site: SITE, id: bad } }),
+      });
+      expect(res.status).toBe(400);
+    }
+  });
+
+  it('keeps both ids when one person marks two comments at once', async () => {
+    const [a, b, c] = [await comment(), await comment(), await comment()];
+    await Promise.all([a, b, c].map((id) => actAs('race@example.com', 'seen', id)));
+    expect(Object.keys((await readSeen('race@example.com'))!.seen).sort()).toEqual(
+      [a, b, c].sort(),
+    );
+  });
+
+  it("publishes the person's seen doc so their other tabs update", async () => {
+    const id = await comment();
+    const publish = vi.fn();
+    await comments.actions!.seen!.handler(as('pub@example.com', publish), { site: SITE, id });
+    expect(publish).toHaveBeenCalledWith(SITE, {
+      collection: '_plugin:comments:seen',
+      event: expect.stringMatching(/^(create|update)$/),
+      doc: expect.objectContaining({ user: 'pub@example.com', seen: { [id]: expect.any(String) } }),
+    });
+  });
+});
+
+describe('comment reactions', () => {
+  const SITE = 'rxsite';
+  const post = (name: string, args: Record<string, unknown>) =>
+    cc(`/api/plugins/comments/actions/${name}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ args: { site: SITE, ...args } }),
+    });
+  const thread = async () => {
+    const { result: head } = await act('create', { site: SITE, text: 'head' });
+    const { result: reply } = await act('reply', { site: SITE, id: String(head.id), text: 'r' });
+    return { head: String(head.id), reply: String(reply.id) };
+  };
+
+  it('stores a reaction on a comment and on a reply under the thread', async () => {
+    const { head, reply } = await thread();
+    const { result: onHead } = await act('react', { site: SITE, id: head, emoji: '👍' });
+    const { result: onReply } = await act('react', { site: SITE, id: reply, emoji: '🎉' });
+    expect(onHead).toMatchObject({ reaction: '👍', parentId: head, reactTo: head, text: '' });
+    expect(onReply).toMatchObject({ reaction: '🎉', parentId: head, reactTo: reply });
+  });
+
+  it('keeps one record per person, emoji and target, and revives a removed one', async () => {
+    const { head } = await thread();
+    const { result: first } = await act('react', { site: SITE, id: head, emoji: '👀' });
+    const { result: again } = await act('react', { site: SITE, id: head, emoji: '👀' });
+    expect(again.id).toBe(first.id);
+    await act('delete', { site: SITE, id: String(first.id) });
+    const { result: back } = await act('react', { site: SITE, id: head, emoji: '👀' });
+    expect(back).toMatchObject({ id: first.id, deleted: false });
+    const { result: other } = await act('react', { site: SITE, id: head, emoji: '🔥' });
+    expect(other.id).not.toBe(first.id);
+  });
+
+  it.each([
+    [{ reaction: '🙃', text: '' }, 'unknown reaction'],
+    [{ reaction: '👍', text: 'hi' }, 'no text'],
+    [{ text: '' }, 'text are required'],
+    [{ text: 'x', reactTo: 'abc' }, 'reactTo needs'],
+  ])('400s a bad reaction create %#', async (args, error) => {
+    const res = await post('create', args);
+    expect(res.status).toBe(400);
+    expect((await res.json<{ error: string }>()).error).toContain(error);
+  });
+
+  it('refuses a reactTo outside the thread and a reaction to a reaction', async () => {
+    const a = await thread();
+    const b = await thread();
+    const res = await post('create', {
+      text: '',
+      reaction: '👍',
+      parentId: a.head,
+      reactTo: b.reply,
+    });
+    expect((await res.json<{ error: string }>()).error).toContain('not a comment in thread');
+    const { result: r } = await act('react', { site: SITE, id: a.head, emoji: '❤️' });
+    const res2 = await post('react', { id: String(r.id), emoji: '👍' });
+    expect(res2.status).toBe(400);
+  });
+
+  it('exports and shows reactions under the comment and the reply, and page reactions with their quote', async () => {
+    const { head, reply } = await thread();
+    await act('react', { site: SITE, id: head, emoji: '✅' });
+    await act('react', { site: SITE, id: reply, emoji: '😂' });
+    const { result: onPage } = await act('create', {
+      site: SITE,
+      text: '',
+      reaction: '🔥',
+      selector: 'main > p',
+      quote: 'ships today',
+    });
+    const md = (await act('export', { site: SITE })).result as unknown as string;
+    const block = (id: string) => md.slice(md.indexOf(`[${id}]`)).split('\n## ')[0]!;
+    expect(block(head)).toContain('- reactions: ✅ ×1 (Dev)');
+    expect(block(head)).toContain('- reply (Dev): r\n  - reactions: 😂 ×1 (Dev)');
+    expect(block(String(onPage.id))).toContain('(open) 🔥 reaction');
+    expect(block(String(onPage.id))).toContain('- quote: "ships today"');
+    expect(md).not.toContain(
+      `[${String((await act('react', { site: SITE, id: head, emoji: '✅' })).result.id)}]`,
+    );
+
+    const shown = (await act('show', { site: SITE, id: head })).result as unknown as string;
+    expect(shown).toContain('reactions: ✅ ×1 (Dev)');
+    expect(shown).toContain('↳ Dev: r\n    reactions: 😂 ×1 (Dev)');
+  });
+});
+
+describe('comment anchors', () => {
+  const post = (args: Record<string, unknown>) =>
+    cc('/api/plugins/comments/actions/create', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ args: { site: 'qsite', text: 'x', ...args } }),
+    });
+
+  it('stores a quote normalized and a point as sent', async () => {
+    const { result } = await act('create', {
+      site: 'qsite',
+      text: 'say per user',
+      page: '/pricing',
+      selector: '#plans > p',
+      quote: 'starts at $9   per\nseat',
+      quotePrefix: 'For small teams,\u00a0pricing ',
+      quoteSuffix: ', billed monthly.',
+      point: '0.4213,0.8800',
+    });
+    expect(result).toMatchObject({
+      selector: '#plans > p',
+      quote: 'starts at $9 per seat',
+      quotePrefix: 'For small teams, pricing ',
+      quoteSuffix: ', billed monthly.',
+      point: '0.4213,0.8800',
+    });
+    const stored = await (
+      await cc(`/api/db/_plugin:comments/${String(result.id)}`, {
+        headers: { 'x-brisk-site': 'qsite' },
+      })
+    ).json<Record<string, unknown>>();
+    expect(stored.quote).toBe('starts at $9 per seat');
+  });
+
+  it.each([
+    [{ selector: 'p', quote: 'a'.repeat(501) }, 'quote'],
+    [{ selector: 'p', point: '1.5,0' }, 'point'],
+    [{ quote: 'orphan words' }, 'selector'],
+    [{ selector: 'p', quote: 42 }, 'quote'],
+  ])('400s a bad anchor %#, naming the field', async (args, field) => {
+    const res = await post(args);
+    expect(res.status).toBe(400);
+    expect((await res.json<{ error: string }>()).error).toContain(field);
+  });
+
+  it('stores no anchor fields for a legacy create', async () => {
+    const { result } = await act('create', {
+      site: 'qsite',
+      text: 'old style',
+      page: '/',
+      selector: 'h1',
+    });
+    expect(result.selector).toBe('h1');
+    for (const k of ['quote', 'quotePrefix', 'quoteSuffix', 'point'])
+      expect(result).not.toHaveProperty(k);
+  });
+
+  it('exports the quote, its context, and the spot', async () => {
+    await act('create', {
+      site: 'qsite',
+      text: 'quoted one',
+      selector: 'main > p',
+      quote: 'per "seat"',
+      quotePrefix: 'at $9 ',
+      quoteSuffix: ', billed',
+    });
+    await act('create', { site: 'qsite', text: 'spot one', selector: 'svg', point: '0.82,0.12' });
+    const md = (await act('export', { site: 'qsite' })).result as unknown as string;
+    const block = (title: string) => md.slice(md.indexOf(title)).split('\n## ')[0]!;
+    expect(block('quoted one')).toContain(
+      '- selector: `main > p`\n- quote: "per \\"seat\\""\n- before: "at $9 "\n- after: ", billed"\n',
+    );
+    expect(block('spot one')).toContain('- spot: 82% from left, 12% from top of the element\n');
+  });
+
+  it('keeps the first seven create args in place and appends the anchor fields, then reaction', async () => {
+    const manifest = await (
+      await cc('/api/plugins/comments')
+    ).json<{
+      actions: { create: { args: { name: string }[] } };
+    }>();
+    expect(manifest.actions.create.args.map((a) => a.name)).toEqual([
+      'site',
+      'text',
+      'page',
+      'selector',
+      'label',
+      'textSnippet',
+      'html',
+      'quote',
+      'quotePrefix',
+      'quoteSuffix',
+      'point',
+      'reaction',
+      'route',
+    ]);
+  });
+});
+
 describe('registry', () => {
   it('installs comments by default', async () => {
     const res = await SELF.fetch('http://localhost/api/plugins');
@@ -630,6 +1020,13 @@ describe('DocStore optimistic concurrency', () => {
     const stale = await s.update('cas', 'c', doc.id, { v: 3 }, { ifUpdatedAt: doc.updatedAt });
     expect(stale).toBeNull();
     expect(await s.get('cas', 'c', doc.id)).toMatchObject({ v: 2 });
+  });
+
+  it('creates under a caller-chosen id exactly once', async () => {
+    const s = store();
+    expect(await s.create('cas', 'fixed', { v: 1 }, { id: 'only' })).toMatchObject({ id: 'only' });
+    await expect(s.create('cas', 'fixed', { v: 2 }, { id: 'only' })).rejects.toThrow();
+    expect(await s.get('cas', 'fixed', 'only')).toMatchObject({ v: 1 });
   });
 
   it('applies an update whose snapshot is current', async () => {

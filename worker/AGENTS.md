@@ -5,17 +5,17 @@ router, dashboard. Request flow and storage layout: README → Architecture.
 
 ## Map
 
-| File           | Owns                                                                                                |
-| -------------- | --------------------------------------------------------------------------------------------------- |
-| `src/app.ts`   | All HTTP routes, site resolution, the static-serving fallback                                       |
-| `src/sites.ts` | Deploys (atomic pointer swap), serving from R2, site CRUD, name rules                               |
-| `src/docs.ts`  | The document store on D1 (`docs` table)                                                             |
-| `src/room.ts`  | `SiteRoom` Durable Object: db events, channels, presence ([protocol](../docs/realtime-protocol.md)) |
-| `src/auth.ts`  | Google OAuth, session cookies, dev identity, personal CLI tokens (`/auth/cli`) + CI deploy token    |
-| `src/ai.ts`    | Anthropic/OpenAI proxy; provider picked by configured key                                           |
-| `src/plugins/` | Curated, forkable plugin layer (registry, `/api/plugins`, HTML injection) + the `comments` plugin   |
-| `assets/`      | The dashboard (the built-in `home` site) + generated `brisk.js` + built plugin widgets (`plugins/`) |
-| `migrations/`  | D1 schema; add new numbered files, never edit applied ones                                          |
+| File           | Owns                                                                                                                                                                 |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `src/app.ts`   | All HTTP routes, site resolution, the static-serving fallback                                                                                                        |
+| `src/sites.ts` | Deploys (atomic pointer swap), serving from R2, site CRUD, name rules                                                                                                |
+| `src/docs.ts`  | The document store on D1 (`docs` table)                                                                                                                              |
+| `src/room.ts`  | `SiteRoom` Durable Object: db events, channels, presence ([protocol](../docs/realtime-protocol.md))                                                                  |
+| `src/auth.ts`  | Google OAuth, session cookies, dev identity, personal CLI tokens (`/auth/cli`) + CI deploy token                                                                     |
+| `src/ai.ts`    | Anthropic/OpenAI proxy; provider picked by configured key                                                                                                            |
+| `src/plugins/` | Curated, forkable plugin layer (registry, `/api/plugins`, HTML injection) + the `comments` plugin                                                                    |
+| `assets/`      | The dashboard (the built-in `home` site) + generated `brisk.js`, `changelog.html`, `llms.txt`, `skill.md`, `sdk.md` (`scripts/`) + built plugin widgets (`plugins/`) |
+| `migrations/`  | D1 schema; add new numbered files, never edit applied ones                                                                                                           |
 
 ## Two assemblies, one core
 
@@ -89,6 +89,12 @@ is a later opt-in.
   segment there too.
 - **`home` is just a site.** The dashboard in `assets/` serves only while no
   deployed site named `home` exists. Don't special-case it beyond that.
+- **An injected page's etag is derived, not measured.** `injectWidgets`
+  (`plugins/inject.ts`) tags a page with the stored file's etag plus a digest of
+  the script tags it adds; that tag is what lets a member's reload be a 304.
+  Anything else injection ever writes into a page must be folded into the tag,
+  or a changed page keeps answering "not modified" and a deploy looks like it
+  didn't take.
 - **Plugin collections (`_plugin:*`) are write-guarded.** The generic db
   routes reject direct writes to the reserved namespace (`isPluginCollection`
   in `app.ts`); a plugin mutates its own collections through its action
@@ -101,7 +107,15 @@ is a later opt-in.
   `/files/`, or `/auth/` are visitor-blocked by default — any other GET
   becomes publicly viewable, so check that function when adding routes.
   Visitor static responses are edge-cached (`serveSiteFor` in `app.ts`);
-  members always bypass the cache.
+  members always bypass the cache. `OPEN_PAGES` (`/llms.txt`, the `/skill`
+  page, `/skill.md`, `/sdk.md`, and the shell assets `/skill` loads) is the one
+  exception that applies on private instances too — they hold only the repo's
+  docs, so anyone can install the skill before signing in. If `skill.html`
+  loads a new asset, add it there (a test in `auth.test.ts` checks). Those pages
+  have their own routes in `app.ts` that read the worker asset directly, so a
+  deployed `home` site can't shadow them the way it shadows `/docs`; keep it
+  that way. The shell assets (`SHELL_ASSETS`) are the exception: a request that
+  could already read the `home` site still gets that site's own copy.
 
 ## Working on it
 

@@ -14,6 +14,7 @@ import {
   runDeployParity,
   runHttpParity,
   runRealtimeParity,
+  runServingParity,
   runUploadLimitParity,
 } from './parity/suite';
 
@@ -81,6 +82,7 @@ afterAll(async () => {
 
 runHttpParity(() => base);
 runUploadLimitParity((path, body) => fetch(`${base}${path}`, { method: 'POST', body }));
+runServingParity((path, init) => fetch(`${base}${path}`, init));
 runRealtimeParity(() => base);
 runDeployParity({
   base: () => base,

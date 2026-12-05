@@ -1,141 +1,397 @@
 /* Brisk comments widget. Injected into pages that enable the comments plugin.
- * Drafts live in localStorage (local-first); publishing promotes them to
- * brisk.db via the plugin's server actions, which stamp the author and append
- * an audit event. Reads use the SDK when the page loads /brisk.js and fall
- * back to the same fetch the write path uses when it doesn't — only realtime
- * needs the SDK (without it the list refreshes after each of our own actions).
- *
- * Look: "Notecard" — Brisk's warm paper + hyperlink blue + monospace, ink
- * borders and hard offset shadows (the deploy modal's family), light/dark aware. */
-type Brisk = {
-  db: {
-    collection(name: string): {
-      list(opts?: { limit?: number; sort?: string }): Promise<BdDoc[]>;
-      subscribe(h: {
-        onCreate?: (d: BdDoc) => void;
-        onUpdate?: (d: BdDoc) => void;
-        onDelete?: (id: string) => void;
-      }): () => void;
-    };
-  };
-};
-interface BdDoc {
-  id: string;
-  createdAt: string;
-  [k: string]: unknown;
-}
+ * Every write goes through the plugin's server actions, which stamp the author
+ * and append an audit event. Each site's data lives in its SiteComments (site-comments.ts). */
+import {
+  anchorFields,
+  captureQuote,
+  flatten,
+  locateQuote,
+  SCAN_MAX,
+  type Anchor,
+  type FlatText,
+  type Quote,
+} from './anchor';
+import { submitComment, type NewComment } from './compose';
+import { icon } from './icons';
+import {
+  composeHint,
+  insertMention,
+  listeningAgents,
+  mentionHref,
+  mentionQuery,
+  parseMentionItems,
+  personHandle,
+  pickOptions,
+  staleIn,
+  takeDeepLink,
+  unreadMentionCount,
+  type MentionItem,
+  type PickOption,
+} from './mention-ui';
+import { followedByAgent, type Person } from './mentions';
+import { oldDrafts } from './old-drafts';
+import {
+  escapeHtml,
+  menuHead,
+  menuHtml,
+  panelHtml,
+  pickerHtml,
+  quickBarHtml,
+  quoteHtml,
+  spotName,
+  threadHtml,
+  type MenuItem,
+} from './panel';
+import { siteComments, storageKey, type Me, type SiteComments } from './site-comments';
+import { DOCK_MIN, HIGHLIGHT_CSS, PANEL_W, WIDGET_CSS } from './styles';
+import {
+  canonicalPath,
+  matches,
+  onPage,
+  pageHref,
+  panelView,
+  parseEmoji,
+  parseFilter,
+  parseScope,
+  pinShown,
+  routeOf,
+  threadMarkdown,
+  type Emoji,
+  type Filter,
+  type PanelState,
+  type RankOf,
+  type StoredDoc,
+  type Thread,
+} from './threads';
 
 (() => {
   const tag = document.querySelector<HTMLScriptElement>('script[data-brisk-plugin="comments"]');
   const SITE = tag?.dataset.briskSite ?? '';
   const marker = window as { __briskComments?: boolean };
-  if (marker.__briskComments) return;
+  // A framed page is part of the page around it, so only the top page gets one.
+  if (marker.__briskComments || window.self !== window.top) return;
   marker.__briskComments = true;
 
-  // The SDK is optional: without /brisk.js the widget reads over plain fetch
-  // and skips realtime — drafts, publishing, and published views all still work.
-  const sdk = (window as { brisk?: Brisk }).brisk;
+  // Dropped before any page identity is read, so the page matches its comments.
+  const deep = takeDeepLink(location.search);
+  if (deep.search !== location.search)
+    history.replaceState(history.state, '', location.pathname + deep.search + location.hash);
+  const linked = deep.id;
 
-  const COLLECTION = '_plugin:comments';
-  const key = (k: string) => `brisk:comments:${SITE}:${k}`;
-  type Status = 'open' | 'resolved' | 'deleted' | 'all';
-
-  const escapeHtml = (s: string) =>
-    (s || '').replace(
-      /[&<>"]/g,
-      (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch]!,
-    );
+  const recall = (k: string) => localStorage.getItem(storageKey(SITE, k));
+  const remember = (k: string, v: string) => localStorage.setItem(storageKey(SITE, k), v);
   const clean = (s: string, n: number) => (s || '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 
-  function timeAgo(iso: string): string {
-    const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
-    if (Number.isNaN(s)) return '';
-    if (s < 60) return 'just now';
-    if (s < 3600) return `${Math.floor(s / 60)}m`;
-    if (s < 86400) return `${Math.floor(s / 3600)}h`;
-    return `${Math.floor(s / 86400)}d`;
+  let hidden = recall('hidden') === '1';
+  let collapsed = recall('collapsed') === '1';
+  /** Hides the pins only — independent of collapsing the toolbar. */
+  let pinsHidden = recall('pins') === '1';
+  const panel: PanelState = {
+    open: recall('panel') === '1',
+    scope: parseScope(recall('scope')),
+    filter: parseFilter(recall('filter')),
+    expanded: null,
+  };
+  let armed: string | null = null;
+  let popThread: { id: string; since: string | undefined } | null = null;
+  const buffers = new Map<string, string>();
+
+  let me: Me = { email: '', name: '' };
+  const whoAmI: Promise<Me | null> = fetch('/api/me')
+    .then((r) => (r.ok ? (r.json() as Promise<{ email?: string; name?: string }>) : null))
+    .then((who) => {
+      if (!who?.email) throw new Error('/api/me refused');
+      return (me = { email: who.email, name: who.name ?? '' });
+    })
+    .catch((err: unknown) => {
+      console.warn('[comments] unread state unavailable:', err);
+      return null;
+    });
+
+  const sites = new Map<string, SiteComments>();
+  /** The SiteComments of the site that owns `x`; every read and write goes through it. */
+  const on = (x: { site: string }): SiteComments => {
+    let s = sites.get(x.site);
+    if (!s) {
+      const created = (d: StoredDoc) => void (mentionsMe(d) && refreshMentions());
+      sites.set(
+        x.site,
+        (s = siteComments(x.site, { me: whoAmI, changed: () => render(), created })),
+      );
+    }
+    return s;
+  };
+  let threads: Thread[] = [];
+  const threadById = (id: string | undefined) => threads.find((t) => t.id === id);
+  const unsent = oldDrafts(
+    () => shown.homes,
+    (site, args) => on({ site }).act('create', args),
+  );
+
+  /** The server's first page of people for each @ query, so retyping is instant.
+   *  The picker never holds the whole org. */
+  const found = new Map<string, Person[]>();
+  const PICK_PAGE = 8;
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  function searchPeople(query: string, ta: HTMLTextAreaElement) {
+    clearTimeout(searchTimer);
+    if (found.has(query)) return;
+    searchTimer = setTimeout(() => {
+      void fetch(`/api/users?q=${encodeURIComponent(query)}&limit=${PICK_PAGE}`)
+        .then(async (res) => {
+          if (!res.ok) throw new Error(`/api/users: ${res.status}`);
+          if (found.size > 200) found.clear();
+          found.set(query, ((await res.json()) as { users?: Person[] }).users ?? []);
+          // The picker may have closed while it had no one to show yet.
+          if (root.activeElement === ta) updatePicker(ta);
+        })
+        .catch((err: unknown) => console.warn('[comments] people unavailable:', err));
+    }, 120);
   }
 
-  // ---- local draft store ----------------------------------------------------
-  interface Draft {
-    id: string;
-    text: string;
-    page: string;
-    selector: string;
-    label: string;
-    textSnippet: string;
-    html: string;
-    /** The element's data-* attributes — often the fastest grep for an agent. */
-    dataAttrs?: string;
-    createdAt: string;
+  /** The agents listening on each site in view, from the site's heartbeats. */
+  let listening = new Map<string, ReadonlySet<string>>();
+  const NONE: ReadonlySet<string> = new Set();
+  const listeningOn = (site: string) => listening.get(site) ?? NONE;
+  let staleTimer: ReturnType<typeof setTimeout> | undefined;
+  function updateListening(v: View) {
+    clearTimeout(staleTimer);
+    const now = Date.now();
+    listening = new Map(
+      v.sites.map((site) => [site, listeningAgents(on({ site }).beats().values(), now)]),
+    );
+    const lefts = v.sites
+      .map((site) => staleIn(on({ site }).beats().values(), now))
+      .filter((n): n is number => n !== null);
+    if (lefts.length) staleTimer = setTimeout(render, Math.min(...lefts) + 50);
   }
-  const loadDrafts = (): Draft[] => {
+
+  /** null until the first `mentions` fetch lands; the Mentions UI stays hidden till then. */
+  let mentionItems: MentionItem[] | null = null;
+  let mentionsGone = false;
+  let mentionsView = recall('view') === 'mentions';
+  let mentionsAt = 0;
+  /** Bumped when this page marks a mention read, so an older read cannot undo it. */
+  let mentionsEpoch = 0;
+  async function refreshMentions() {
+    if (!me.email || mentionsGone) return;
+    mentionsAt = Date.now();
+    const epoch = mentionsEpoch;
     try {
-      return JSON.parse(localStorage.getItem(key('drafts')) || '[]') as Draft[];
-    } catch {
-      return [];
-    }
-  };
-  let drafts = loadDrafts();
-  const saveDrafts = () => localStorage.setItem(key('drafts'), JSON.stringify(drafts));
-
-  let hidden = localStorage.getItem(key('hidden')) === '1';
-  let collapsed = localStorage.getItem(key('collapsed')) === '1';
-  let filter = (localStorage.getItem(key('filter')) as Status) || 'open';
-  /** Hides the numbered pins only — independent of collapsing the toolbar. */
-  let pinsHidden = localStorage.getItem(key('pins')) === '1';
-
-  // ---- published comments (brisk.db) ---------------------------------------
-  let published: BdDoc[] = [];
-  const refreshPublished = async () => {
-    if (sdk) {
-      published = await sdk.db.collection(COLLECTION).list({ limit: 500, sort: '-created' });
-    } else {
-      // No /brisk.js on this page: read the collection through the same route
-      // the SDK wraps, so published comments still show up.
-      const res = await fetch(`/api/db/${COLLECTION}?limit=500&sort=-created`, {
-        headers: { 'x-brisk-site': SITE },
+      const res = await fetch('/api/plugins/comments/actions/mentions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ args: {} }),
       });
-      if (!res.ok) return;
-      published = ((await res.json()) as { docs: BdDoc[] }).docs;
+      if (res.status === 404) mentionsGone = true;
+      if (!res.ok) throw new Error(`mentions: ${res.status}`);
+      const items = parseMentionItems(((await res.json()) as { result: unknown }).result);
+      if (epoch !== mentionsEpoch) return void refreshMentions();
+      mentionItems = items;
+      render();
+    } catch (err) {
+      console.warn('[comments] mentions unavailable:', err);
     }
-    render();
-  };
-  if (sdk) {
-    sdk.db.collection(COLLECTION).subscribe({
-      onCreate: (d) => {
-        published = [d, ...published.filter((p) => p.id !== d.id)];
-        render();
-      },
-      onUpdate: (d) => {
-        published = published.map((p) => (p.id === d.id ? d : p));
-        render();
-      },
-      onDelete: (id) => {
-        published = published.filter((p) => p.id !== id);
-        render();
-      },
-    });
   }
+  const mentionsMe = (d: StoredDoc) =>
+    Array.isArray(d.mentions) &&
+    d.mentions.includes(me.email.trim().toLowerCase()) &&
+    String(d.createdByEmail ?? '').toLowerCase() !== me.email.trim().toLowerCase();
+  const clearMention = (site: string, threadId: string) => {
+    mentionsEpoch++;
+    mentionItems =
+      mentionItems?.map((m) =>
+        m.site === site && m.threadId === threadId ? { ...m, unread: false } : m,
+      ) ?? null;
+  };
+  void whoAmI.then((who) => who && refreshMentions());
 
-  const action = async (name: string, args: Record<string, string>): Promise<BdDoc> => {
-    const res = await fetch(`/api/plugins/comments/actions/${name}`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ args: { site: SITE, ...args } }),
+  let siteUrls: Promise<Map<string, string>> | null = null;
+  const siteUrl = async (name: string): Promise<string | undefined> => {
+    siteUrls ??= fetch('/api/sites').then(async (res) => {
+      if (!res.ok) throw new Error(`/api/sites: ${res.status}`);
+      const { sites } = (await res.json()) as { sites: { name: string; url: string }[] };
+      return new Map(sites.map((x) => [x.name, x.url]));
     });
-    if (!res.ok) throw new Error(`${name} failed: ${res.status}`);
-    // With realtime unavailable, our own mutations won't push back — re-read.
-    if (!sdk) void refreshPublished();
-    return ((await res.json()) as { result: BdDoc }).result;
+    try {
+      return (await siteUrls).get(name);
+    } catch (err) {
+      siteUrls = null;
+      console.warn('[comments] site list unavailable:', err);
+      return undefined;
+    }
+  };
+
+  async function writeSeen(id: string, stamp: string) {
+    const t = threadById(id);
+    if (!t) return;
+    try {
+      await on(t).markSeen(id, stamp);
+      if (stamp) {
+        clearMention(t.site, id);
+        render();
+      } else void refreshMentions();
+    } catch {
+      toast(stamp ? 'Could not mark it read' : 'Could not mark it unread');
+    }
+  }
+  const markRead = (id: string) => void writeSeen(id, new Date().toISOString());
+  const markUnread = (id: string) => {
+    if (panel.expanded?.id === id) panel.expanded = null;
+    if (popThread?.id === id) closePop();
+    void writeSeen(id, '');
+  };
+
+  // ---- same-origin frames ---------------------------------------------------
+  // The widget runs only on the top page, so it reaches into same-origin frames
+  // itself. A selector starts at the comment's own page and names the frames
+  // without comments of their own on the way: `#pane-a >>> main > p`.
+  // Page nodes can come from a frame's realm: test nodeType, never instanceof.
+  const FRAME_SEP = ' >>> ';
+  const frameDoc = (el: Element): Document | null =>
+    el.localName === 'iframe' || el.localName === 'frame'
+      ? (el as HTMLIFrameElement).contentDocument
+      : null;
+  const docFor = (n: Node): Document => n.ownerDocument ?? (n as Document);
+  const styleOf = (el: Element) => (el.ownerDocument.defaultView ?? window).getComputedStyle(el);
+  const framesOf = function* (doc: Document) {
+    for (let f = doc.defaultView?.frameElement; f; f = f.ownerDocument.defaultView?.frameElement)
+      yield f;
+  };
+  /** Where a document's viewport starts in the top page's viewport. */
+  const originOf = (doc: Document): XY => {
+    const o = { x: 0, y: 0 };
+    for (const f of framesOf(doc)) {
+      const r = f.getBoundingClientRect();
+      const s = styleOf(f);
+      o.x += r.left + f.clientLeft + parseFloat(s.paddingLeft);
+      o.y += r.top + f.clientTop + parseFloat(s.paddingTop);
+    }
+    return o;
+  };
+  const shift = (r: DOMRect, doc: Document): DOMRect => {
+    if (doc === document) return r;
+    const o = originOf(doc);
+    return new DOMRect(r.x + o.x, r.y + o.y, r.width, r.height);
+  };
+  const boxOf = (el: Element) => shift(el.getBoundingClientRect(), el.ownerDocument);
+  const mid = (r: DOMRect): XY => ({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+  const boxesOf = (r: Range) =>
+    [...r.getClientRects()].map((b) => shift(b, docFor(r.startContainer)));
+  /** A mouse event's position in the top page's viewport. */
+  const pointOf = (e: MouseEvent): XY => {
+    const doc = e.view?.document;
+    const o = doc && doc !== document ? originOf(doc) : { x: 0, y: 0 };
+    return { x: e.clientX + o.x, y: e.clientY + o.y };
+  };
+  /** False when a frame around `doc` is hidden or scrolls `at` out of its box. */
+  const seenThrough = (doc: Document, at: XY): boolean => {
+    for (const f of framesOf(doc)) {
+      if (!onScreen(f)) return false;
+      const r = boxOf(f);
+      const left = r.left + f.clientLeft;
+      const top = r.top + f.clientTop;
+      if (at.x < left || at.x > left + f.clientWidth || at.y < top || at.y > top + f.clientHeight)
+        return false;
+    }
+    return true;
+  };
+  /** The top page and every same-origin frame inside it. */
+  const pageDocs = (): Document[] => {
+    const out = [document];
+    for (let i = 0; i < out.length; i++)
+      for (const f of out[i]!.querySelectorAll('iframe, frame')) {
+        const d = frameDoc(f);
+        if (d?.documentElement) out.push(d);
+      }
+    return out;
+  };
+  // ---- homes: the pages that own comments ------------------------------------
+  // The top page, and every same-origin frame whose page carries its own
+  // comments tag. A comment is saved on the site and page of its home.
+  interface Home {
+    readonly site: string;
+    /** pathname + search + a `#/` route: what a comment's `page` stores. */
+    readonly page: string;
+    readonly path: string;
+    /** pathname + search, without the route. */
+    readonly bare: string;
+    readonly route: string;
+    readonly doc: Document;
+  }
+  /** Read live, never cached: the tag sits at the end of the body, so a frame
+   *  still parsing has none yet. */
+  const tagSite = (doc: Document): string | null =>
+    doc.querySelector<HTMLScriptElement>('script[data-brisk-plugin="comments"]')?.dataset
+      .briskSite || null;
+  const topWhere = () => ({ site: SITE, hostname: location.hostname, pathname: location.pathname });
+  const homeAt = (doc: Document, site: string): Home => {
+    const win = doc.defaultView!;
+    const path = canonicalPath(win.location.pathname, site, topWhere());
+    const bare = path + win.location.search;
+    const route = routeOf(win.location.hash);
+    return { site, page: bare + route, path, bare, route, doc };
+  };
+  const homeOf = (doc: Document): Home => {
+    for (let d: Document | undefined = doc; d && d !== document; ) {
+      const site = tagSite(d);
+      if (site) return homeAt(d, site);
+      d = d.defaultView?.frameElement?.ownerDocument;
+    }
+    return homeAt(document, SITE);
+  };
+
+  interface View {
+    /** The top page first, then the framed homes; the index is the rank. */
+    readonly homes: readonly Home[];
+    readonly sites: readonly string[];
+    /** Changes when a home appears, leaves, reloads or changes page. */
+    readonly key: string;
+  }
+  const docIds = new WeakMap<Document, number>();
+  let docCount = 0;
+  const docId = (d: Document) => docIds.get(d) ?? (docIds.set(d, ++docCount), docCount);
+  const view = (): View => {
+    const homes = pageDocs().flatMap((d) => {
+      const site = d === document ? SITE : tagSite(d);
+      return site ? [homeAt(d, site)] : [];
+    });
+    return {
+      homes,
+      sites: [...new Set(homes.map((h) => h.site))],
+      key: homes.map((h) => `${docId(h.doc)} ${h.site} ${h.page}`).join('\n'),
+    };
+  };
+  let shown: View = { homes: [], sites: [], key: '' };
+  type ThreadPage = Pick<Thread, 'site' | 'page' | 'route'>;
+  const shows = (h: Home, t: ThreadPage) => h.site === t.site && onPage(t, h);
+  const homesOf = (t: ThreadPage) => shown.homes.filter((h) => shows(h, t));
+  const rankOf: RankOf = (t) => shown.homes.findIndex((h) => shows(h, t));
+
+  /** The innermost focused element, through same-origin frames. */
+  const deepActive = (): Element | null => {
+    let el = document.activeElement;
+    for (let d = el && frameDoc(el); d?.activeElement; d = frameDoc(el!)) el = d.activeElement;
+    return el;
   };
 
   // ---- element anchoring (ported from html-grab) ---------------------------
   function cssPath(el: Element): string {
+    const own = localPath(el);
+    const doc = el.ownerDocument;
+    const frame = doc.defaultView?.frameElement;
+    if (!frame || !own || tagSite(doc)) return own;
+    const outer = cssPath(frame);
+    return outer && outer + FRAME_SEP + own;
+  }
+  function localPath(el: Element): string {
     if (el.id) return `#${CSS.escape(el.id)}`;
+    const body = el.ownerDocument.body;
+    if (el === body) return 'body';
     const parts: string[] = [];
     let node: Element | null = el;
-    while (node && node.nodeType === 1 && node !== document.body && parts.length < 6) {
+    while (node && node.nodeType === 1 && node !== body && parts.length < 6) {
       if (node.id) {
         parts.unshift(`#${CSS.escape(node.id)}`);
         break;
@@ -156,6 +412,22 @@ interface BdDoc {
       .slice(0, 2)
       .map((c) => `.${c}`)
       .join('')}`;
+  const elementFields = (el: Element) => ({
+    label: nameOf(el),
+    textSnippet: clean(el.textContent ?? '', 140),
+    html: clean(el.outerHTML, 300),
+  });
+  const HEADING = 'h1, h2, h3, h4, h5, h6, [role="heading"]';
+  const nameOf = (el: Element) => {
+    const text = (e: Element | null) => (e as HTMLElement | null)?.innerText ?? e?.textContent;
+    const ownText = el.matches(`${HEADING}, button, a[href], label, summary, legend`);
+    return spotName([
+      el.getAttribute('aria-label'),
+      ownText ? text(el) : null,
+      text(el.querySelector(HEADING)),
+      labelOf(el),
+    ]);
+  };
 
   // ---- shadow host ----------------------------------------------------------
   const host = document.createElement('div');
@@ -164,7 +436,7 @@ interface BdDoc {
   const root = host.attachShadow({ mode: 'open' });
   // Keep widget interaction off the host page's own handlers — typing 'w' in a
   // comment must not scroll a game, arrows must not move tiles, wheel over the
-  // drawer must not feed a scroll-jack library (html-grab lesson). Bubble-phase
+  // panel must not feed a scroll-jack library (html-grab lesson). Bubble-phase
   // on the shadow root: every widget handler runs earlier (document-capture
   // onKey on the way down, per-element listeners at target), so only the leak
   // out to the page is cut. Capture-phase page listeners on document still see
@@ -172,283 +444,39 @@ interface BdDoc {
   for (const type of ['keydown', 'keypress', 'keyup', 'wheel', 'mousedown'] as const) {
     root.addEventListener(type, (e) => e.stopPropagation());
   }
-  root.innerHTML = `
-    <style>
-      :host {
-        --paper: oklch(96.5% 0.012 85);
-        --paper-raised: oklch(93.5% 0.014 85);
-        --paper-sunk: oklch(99% 0.008 85);
-        --ink: oklch(24% 0.015 75);
-        --ink-dim: oklch(48% 0.014 75);
-        --line: oklch(87% 0.013 85);
-        --accent: oklch(46% 0.19 262);
-        --accent-soft: oklch(46% 0.19 262 / 0.09);
-        --live: oklch(58% 0.15 150);
-        --warn: oklch(52% 0.17 25);
-        --ease: cubic-bezier(0.23, 1, 0.32, 1);
-        --shadow-hard: 0.4rem 0.4rem 0 var(--line);
-      }
-      @media (prefers-color-scheme: dark) {
-        :host {
-          --paper: oklch(21% 0.012 75);
-          --paper-raised: oklch(26% 0.014 75);
-          --paper-sunk: oklch(17% 0.012 75);
-          --ink: oklch(89% 0.012 85);
-          --ink-dim: oklch(62% 0.012 85);
-          --line: oklch(32% 0.012 75);
-          --accent: oklch(72% 0.13 262);
-          --accent-soft: oklch(72% 0.13 262 / 0.14);
-          --live: oklch(72% 0.14 150);
-          --warn: oklch(64% 0.16 25);
-          --shadow-hard: 0.4rem 0.4rem 0 oklch(0% 0 0 / 0.4);
-        }
-      }
-      * { box-sizing: border-box; }
-      .layer {
-        position: fixed; inset: 0; pointer-events: none;
-        font: 13px/1.5 ui-monospace, 'SF Mono', Menlo, Consolas, monospace; color: var(--ink);
-      }
-      .hi {
-        position: fixed; pointer-events: none; border: 1.5px solid var(--accent);
-        background: var(--accent-soft); border-radius: 5px; display: none;
-        /* glide between elements instead of snapping; linear because it tracks
-           the cursor, and short enough to feel attached to it */
-        transition: all 50ms linear;
-      }
-
-      /* pins — bold ink-bordered circles with a hard offset shadow */
-      .pin {
-        position: fixed; width: 24px; height: 24px; margin: -12px 0 0 -12px; border-radius: 50%;
-        background: var(--accent); color: var(--paper); font-weight: 700; font-size: 0.72rem;
-        display: grid; place-items: center; cursor: pointer; pointer-events: auto;
-        border: 1.5px solid var(--ink); box-shadow: 0.12rem 0.12rem 0 var(--ink); user-select: none;
-        animation: pin-in 220ms var(--ease) both;
-      }
-      @keyframes pin-in { from { opacity: 0; transform: scale(0.85); } }
-      .pin:active { transform: scale(0.94); }
-      /* Status is fill + line style, not hue alone: dashed outline = draft
-         (penciled in, not yet real), solid accent = published open, solid gray
-         = resolved, red + faded = deleted. Identical fills to the sidebar
-         badges, so a pale resolved pin can't be mistaken for a draft. */
-      .pin.resolved { background: var(--ink-dim); color: var(--paper); }
-      .pin.deleted { background: var(--warn); color: var(--paper); opacity: 0.65; }
-      .pin.detached { background: var(--warn); }
-      .pin.draft { background: var(--paper); color: var(--ink); border-style: dashed; }
-
-      /* popover (compose + thread) */
-      .pop {
-        position: fixed; pointer-events: auto; width: 288px; background: var(--paper);
-        border: 1.5px solid var(--ink); border-radius: 12px; padding: 13px;
-        box-shadow: var(--shadow-hard); display: none; opacity: 0; transform: scale(0.96);
-        transform-origin: var(--po, top left);
-        transition: opacity 140ms ease-out, transform 150ms var(--ease);
-      }
-      .pop.show { display: block; }
-      .pop.in { opacity: 1; transform: scale(1); }
-      .pop textarea {
-        width: 100%; min-height: 58px; max-height: 180px; height: 58px; resize: vertical;
-        overflow-y: auto; font: inherit; font-size: 0.82rem; line-height: 1.5; color: var(--ink);
-        background: var(--paper-sunk); border: 1.5px solid var(--line); border-radius: 8px;
-        padding: 7px 8px;
-      }
-      .pop textarea:focus { outline: none; border-color: var(--accent); }
-      .row { display: flex; gap: 6px; justify-content: flex-end; margin-top: 8px; }
-
-      .chead {
-        display: flex; align-items: center; gap: 6px; font-size: 0.74rem; color: var(--ink-dim);
-        margin-bottom: 6px;
-      }
-      .chead strong { color: var(--ink); font-weight: 700; }
-      .chead .sicon { font-size: 0.8em; }
-      .who { cursor: help; text-decoration: underline dotted var(--ink-dim); text-underline-offset: 2px; }
-      .txt { font-size: 0.85rem; white-space: pre-wrap; word-break: break-word; }
-      .thread { display: flex; flex-direction: column; gap: 12px; margin-top: 12px; }
-      .reply { position: relative; padding-left: 15px; }
-      .reply::before { content: '↳'; position: absolute; left: 0; top: 0; color: var(--ink-dim); }
-      .reply .txt { font-size: 0.82rem; }
-      .composebar { margin-top: 14px; padding-top: 12px; border-top: 1.5px solid var(--line); }
-      .ctx { color: var(--ink-dim); font-size: 0.72rem; margin-bottom: 6px; word-break: break-word; }
-
-      /* drawer — slides on transform only */
-      .drawer {
-        position: fixed; top: 0; right: 0; bottom: 0; width: min(360px, 92vw); pointer-events: auto;
-        display: flex; flex-direction: column; background: var(--paper);
-        border-left: 1.5px solid var(--ink); box-shadow: var(--shadow-hard);
-        transform: translateX(calc(100% + 24px)); transition: transform 260ms var(--ease);
-        will-change: transform;
-      }
-      .drawer.open { transform: translateX(0); }
-      .dhead {
-        display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 14px 14px 10px;
-      }
-      .dhead .title { font-weight: 700; flex: 1; }
-      .seg { display: inline-flex; flex-wrap: wrap; gap: 6px; flex-basis: 100%; margin-top: 4px; }
-      .list { overflow: auto; padding: 8px 12px 16px; flex: 1; }
-      /* Sticky action bar: the list scrolls, actions stay reachable. Filters
-         (view state) live at the top; verbs live down here. */
-      .dfoot {
-        display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 10px 14px;
-        border-top: 1.5px solid var(--line);
-      }
-      .dfoot .primary { margin-left: auto; }
-      .item {
-        border: 1.5px solid var(--ink); border-radius: 9px; margin: 8px 0; padding: 10px;
-        background: var(--paper-raised); cursor: pointer;
-      }
-      .item .meta { color: var(--ink-dim); font-size: 0.72rem; margin-top: 4px; }
-      .item .txt { display: flex; align-items: center; gap: 6px; }
-      .item .num {
-        flex: none; display: inline-grid; place-items: center; min-width: 17px; height: 17px;
-        padding: 0 3px; border-radius: 999px; color: var(--paper);
-        font-size: 0.62rem; font-weight: 700;
-        -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
-      }
-      /* Draft badge matches the draft pin: dashed outline, no fill. */
-      .item .num.draft { background: none; color: var(--ink); border: 1.5px dashed var(--ink); }
-      .empty { color: var(--ink-dim); padding: 14px; font-size: 0.8rem; }
-
-      /* buttons */
-      .btn {
-        font: inherit; font-size: 0.8rem; font-weight: 600; cursor: pointer; pointer-events: auto;
-        background: var(--paper); color: var(--ink); border: 1.5px solid var(--ink); border-radius: 8px;
-        padding: 4px 9px; transition: transform 110ms var(--ease);
-      }
-      .btn:active { transform: scale(0.97); }
-      .btn.primary { background: var(--accent); color: var(--paper); }
-      .seg .btn.on { background: var(--ink); color: var(--paper); }
-      .btn.danger, .mi.danger { background: var(--warn); color: var(--paper); }
-      .mi.danger:hover { background: var(--warn); }
-
-      /* fab — icon toolbar. Collapse morphs it into the bubble: the pill and the
-         bubble share the bottom-right anchor and a 43px height, the pill scales
-         toward the bubble's center while the bubble scales up in its place —
-         transform/opacity only, one shared duration so they read as one shape. */
-      .fab {
-        position: fixed; right: 16px; bottom: 16px; pointer-events: auto; display: flex;
-        align-items: center; gap: 8px; background: var(--paper); border: 1.5px solid var(--ink);
-        border-radius: 999px; padding: 5px 13px; box-shadow: var(--shadow-hard);
-        transform-origin: calc(100% - 21.5px) center;
-        transition: transform 260ms var(--ease), opacity 160ms ease-out, visibility 0s;
-      }
-      .layer.collapsed .fab {
-        opacity: 0; transform: scale(0.45); visibility: hidden; pointer-events: none;
-        transition: transform 260ms var(--ease), opacity 160ms ease-out, visibility 0s 260ms;
-      }
-      /* The drawer owns the bottom-right corner while open (its action footer
-         lives there) — the toolbar slides out of its way, sharing the drawer's
-         duration and ease so the two read as one movement. */
-      .layer.drawer-open .fab { transform: translateX(calc(-1 * min(360px, 92vw))); }
-      @media (max-width: 560px) {
-        /* No room beside a 92vw drawer — fade the toolbar out instead. */
-        .layer.drawer-open .fab {
-          opacity: 0; transform: scale(0.45); visibility: hidden; pointer-events: none;
-          transition: transform 260ms var(--ease), opacity 160ms ease-out, visibility 0s 260ms;
-        }
-      }
-      .fab .btn { width: 30px; height: 30px; padding: 0; display: grid; place-items: center; font-size: 0.95rem; line-height: 1; }
-      .fab [data-act='pick'] { font-size: 1.25rem; }
-      .drawer [data-close],
-      .drawer [data-pins] { width: 28px; height: 28px; padding: 0; display: grid; place-items: center; font-size: 1rem; line-height: 1; }
-      .drawer [data-pins] svg { display: block; }
-      .btn[data-tip] { position: relative; }
-      /* Positioned by layout, not translateX(-50%) — a transform leaves
-         odd-width tips on a half-pixel and the text rasterizes soft. Right-
-         aligned to the button: every tip-bearing control hugs the right edge of
-         the screen (toolbar, bubble, drawer head), so tips grow leftward and
-         never overflow the viewport. Whole-px font size + antialiased because
-         tiny light-on-dark text fringes under subpixel AA. */
-      .btn[data-tip]::after,
-      .nub[data-tip]::after {
-        content: attr(data-tip); position: absolute; bottom: calc(100% + 8px);
-        right: 0; width: max-content;
-        transform: translateY(4px); background: var(--ink); color: var(--paper);
-        font-size: 11px; white-space: nowrap; padding: 3px 7px; border-radius: 6px; opacity: 0;
-        -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
-        pointer-events: none; transition: opacity 120ms ease, transform 120ms var(--ease); z-index: 5;
-      }
-      .btn[data-tip]:hover::after,
-      .nub[data-tip]:hover::after { opacity: 1; transform: translateY(0); }
-      /* The drawer head sits at the top of the screen — its tips open downward.
-         (Head only: the action footer's tips keep opening upward.) */
-      .dhead .btn[data-tip]::after { bottom: auto; top: calc(100% + 8px); transform: translateY(-4px); }
-      .dhead .btn[data-tip]:hover::after { transform: translateY(0); }
-      /* Footer buttons hug the drawer's left edge — their tips grow rightward. */
-      .dfoot .btn[data-tip]::after { right: auto; left: 0; }
-
-      /* minimized bubble — the always-visible way back; diameter == pill height */
-      .nub {
-        position: fixed; right: 16px; bottom: 16px; pointer-events: none; display: grid;
-        width: 43px; height: 43px; border-radius: 50%; place-items: center; cursor: pointer;
-        background: var(--accent); color: var(--paper); font: inherit; font-weight: 700;
-        font-size: 0.95rem; border: 1.5px solid var(--ink); box-shadow: var(--shadow-hard);
-        -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
-        opacity: 0; transform: scale(0.45); visibility: hidden;
-        transition: transform 240ms var(--ease), opacity 160ms ease-out, visibility 0s 240ms;
-      }
-      .layer.collapsed .nub {
-        opacity: 1; transform: scale(1); visibility: visible; pointer-events: auto;
-        transition: transform 240ms var(--ease), opacity 160ms ease-out, visibility 0s;
-      }
-      .layer.collapsed .nub:active { transform: scale(0.96); }
-      .layer.collapsed #pins { display: none; }
-
-      /* right-click command menu — anchored above the toolbar/bubble corner */
-      .menu {
-        position: fixed; right: 16px; bottom: 68px; min-width: 190px; pointer-events: auto;
-        background: var(--paper); border: 1.5px solid var(--ink); border-radius: 10px;
-        padding: 5px; box-shadow: var(--shadow-hard); display: none; opacity: 0;
-        transform: scale(0.96); transform-origin: bottom right;
-        transition: opacity 120ms ease-out, transform 140ms var(--ease); z-index: 6;
-      }
-      .menu.show { display: block; }
-      .menu.in { opacity: 1; transform: scale(1); }
-      .menu .mhead {
-        color: var(--ink-dim); font-size: 0.7rem; padding: 4px 9px 6px;
-        border-bottom: 1.5px solid var(--line); margin-bottom: 4px; white-space: nowrap;
-      }
-      .menu .mi {
-        display: flex; width: 100%; align-items: center; gap: 8px; padding: 6px 9px; border: 0;
-        background: none; color: var(--ink); font: inherit; font-size: 0.8rem; text-align: left;
-        border-radius: 6px; cursor: pointer;
-      }
-      .menu .mi:hover { background: var(--accent-soft); }
-      .menu .mi svg { flex: none; }
-
-      .toast {
-        position: fixed; left: 0; right: 0; margin: 0 auto; width: max-content; bottom: 74px;
-        transform: translateY(6px);
-        background: var(--ink); color: var(--paper); font-size: 0.78rem; padding: 7px 13px;
-        border-radius: 999px; pointer-events: none; opacity: 0;
-        -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
-        transition: opacity 180ms ease-out, transform 180ms var(--ease);
-      }
-      .toast.show { opacity: 1; transform: translateY(0); }
-
-      @media (prefers-reduced-motion: reduce) {
-        *, .drawer, .pop, .pin, .toast { transition: none !important; animation: none !important; }
-      }
-    </style>
+  root.innerHTML = `<style>${WIDGET_CSS}</style>
     <div class="layer">
-      <div class="hi" id="hi"></div>
+      <div class="hi" id="hi"><span class="hl" id="hl"></span></div>
       <div id="pins"></div>
-      <div class="pop" id="pop"></div>
-      <aside class="drawer" id="drawer"></aside>
-      <div class="fab" id="fab">
-        <button class="btn" data-act="pick" data-tip="New comment">✎</button>
-        <button class="btn" data-act="log" data-tip="Comment log">☰</button>
-        <button class="btn" data-act="min" data-tip="Minimize">–</button>
+      <div class="pop" id="pop" role="dialog" aria-label="Comment"></div>
+      <aside class="panel" id="panel" aria-label="Comments"></aside>
+      <div class="fab" id="fab" role="toolbar" aria-label="Comments">
+        <button class="ib" data-act="pick" aria-label="New comment" data-tip="New comment">${icon('comment')}</button>
+        <button class="ib" data-act="panel" aria-label="Comments panel" data-tip="Comments">${icon('panel')}<span class="badge" id="badge" hidden></span></button>
+        <button class="ib" data-act="mentions" id="mbtn" aria-label="Mentions" data-tip="Mentions" hidden>${icon('at')}<span class="badge" id="mbadge" hidden></span></button>
+        <span class="sep" aria-hidden="true"></span>
+        <button class="ib" data-act="min" aria-label="Minimize" data-tip="Minimize">${icon('minimize')}</button>
       </div>
-      <button class="nub" id="nub" data-tip="Comments">✎</button>
-      <div class="menu" id="menu"></div>
-      <div class="toast" id="toast"></div>
+      <button class="nub" id="nub" data-act="restore" aria-label="Show comments" data-tip="Comments"></button>
+      <div class="qbar" id="qbar" role="toolbar" aria-label="Comment or react"></div>
+      <div class="menu" id="menu" role="menu"></div>
+      <div class="mpick" id="mpick" role="listbox" aria-label="Tag someone"></div>
+      <div class="toast" id="toast" role="status"></div>
     </div>`;
   const $ = (id: string) => root.getElementById(id)!;
   const hi = $('hi'),
+    hiLabel = $('hl'),
     pins = $('pins'),
     pop = $('pop'),
-    drawer = $('drawer'),
+    panelEl = $('panel'),
+    fab = $('fab'),
+    badge = $('badge'),
+    mbtn = $('mbtn'),
+    mbadge = $('mbadge'),
+    picker = $('mpick'),
     nub = $('nub'),
     menu = $('menu'),
+    qbar = $('qbar'),
     toastEl = $('toast');
   const layer = root.querySelector('.layer')!;
 
@@ -456,116 +484,47 @@ interface BdDoc {
   const toast = (m: string) => {
     toastEl.textContent = m;
     toastEl.classList.add('show');
-    // One timer, reset per toast — an earlier toast's timer must not cut a
-    // later message (e.g. the publish-all summary) short.
+    // One timer, reset per toast: an earlier toast's timer must not cut a later message short.
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 1600);
+    toastTimer = setTimeout(() => toastEl.classList.remove('show'), 1800);
   };
-
-  /** Two-click destructive confirm: first click arms the button ("confirm?"),
-   *  the second fires; hesitation disarms after 2s. Used where the data is
-   *  unrecoverable — draft deletion lives only in this browser. */
-  const armConfirm = (btn: HTMLElement, label: string, fire: () => void) => {
-    btn.onclick = () => {
-      if (btn.dataset.armed) {
-        fire();
-        return;
-      }
-      btn.dataset.armed = '1';
-      btn.textContent = 'confirm?';
-      btn.classList.add('danger');
-      setTimeout(() => {
-        delete btn.dataset.armed;
-        btn.textContent = label;
-        btn.classList.remove('danger');
-      }, 2000);
-    };
-  };
-
-  const statusIcon = (s: Exclude<Status, 'all'>) => {
-    const g = { open: '●', resolved: '✓', deleted: '✕' }[s];
-    const col = { open: 'var(--live)', resolved: 'var(--ink-dim)', deleted: 'var(--warn)' }[s];
-    return `<span class="sicon" title="${s}" style="color:${col}">${g}</span>`;
-  };
-
-  // ---- unified comment view -------------------------------------------------
-  interface View {
-    id: string;
-    kind: 'draft' | 'published';
-    text: string;
-    page: string;
-    selector: string;
-    label: string;
-    status: Exclude<Status, 'all'>;
-    author: string;
-    email: string;
-    at: string;
-    /** Raw ISO timestamp — the number assignment sorts on it. */
-    created: string;
-    parentId: string;
-  }
-  const statusOfDoc = (d: BdDoc): Exclude<Status, 'all'> =>
-    d.deleted ? 'deleted' : d.resolved ? 'resolved' : 'open';
-  const views = (): View[] => [
-    ...drafts.map((d) => ({
-      id: d.id,
-      kind: 'draft' as const,
-      text: d.text,
-      page: d.page,
-      selector: d.selector,
-      label: d.label,
-      status: 'open' as const,
-      author: 'you',
-      email: 'draft — not published',
-      at: timeAgo(d.createdAt),
-      created: d.createdAt,
-      parentId: '',
-    })),
-    ...published.map((d) => ({
-      id: d.id,
-      kind: 'published' as const,
-      text: String(d.text ?? ''),
-      page: String(d.page ?? ''),
-      selector: String(d.selector ?? ''),
-      label: String(d.label ?? ''),
-      status: statusOfDoc(d),
-      author: String(d.createdBy ?? ''),
-      email: String(d.createdByEmail ?? ''),
-      at: timeAgo(d.createdAt),
-      created: d.createdAt,
-      parentId: String(d.parentId ?? ''),
-    })),
-  ];
-  // Page identity includes the query string — ?tab=billing is a different page
-  // to comment on. Comments saved before this (or via the CLI) may carry a bare
-  // pathname, so those still match anywhere on the path.
-  const pageId = () => location.pathname + location.search;
-  const here = (v: View) => v.page === pageId() || v.page === location.pathname;
-  const shown = (v: View) => (filter === 'all' ? true : v.status === filter);
-  const whoTag = (author: string, email: string) =>
-    `<strong class="who" title="${escapeHtml(email || author)}">${escapeHtml(author)}</strong>`;
 
   // ---- pick mode ------------------------------------------------------------
   let picking = false;
   const setPick = (on: boolean) => {
     picking = on;
+    snapshot = null;
+    if (on) {
+      wire();
+      closeBar();
+    }
     hi.style.display = 'none';
-    const b = $('fab').querySelector<HTMLElement>('[data-act="pick"]')!;
+    const b = fab.querySelector<HTMLElement>('[data-act="pick"]')!;
     b.classList.toggle('on', on);
     b.setAttribute('data-tip', on ? 'Cancel (Esc)' : 'New comment');
+    if (panel.open) renderPanel();
   };
-  const elAt = (x: number, y: number): Element | null => {
-    const el = document.elementFromPoint(x, y);
-    return !el || el === host || host.contains(el) ? null : el;
+  const elAt = ({ x, y }: XY): Element | null => {
+    let el = document.elementFromPoint(x, y);
+    if (!el || el === host || host.contains(el)) return null;
+    for (let d = frameDoc(el); d; d = frameDoc(el)) {
+      // Its tag, and so its owner, is not known until the page has parsed.
+      if (d.readyState === 'loading') break;
+      const o = originOf(d);
+      const inner = d.elementFromPoint(x - o.x, y - o.y);
+      if (!inner) break;
+      el = inner;
+    }
+    return el;
   };
   const onMove = (e: MouseEvent) => {
     if (!picking) return;
-    const el = elAt(e.clientX, e.clientY);
+    const el = elAt(pointOf(e));
     if (!el) {
       hi.style.display = 'none';
       return;
     }
-    const r = el.getBoundingClientRect();
+    const r = boxOf(el);
     Object.assign(hi.style, {
       display: 'block',
       left: `${r.left}px`,
@@ -573,21 +532,337 @@ interface BdDoc {
       width: `${r.width}px`,
       height: `${r.height}px`,
     });
+    hiLabel.textContent = labelOf(el);
+    hi.classList.toggle('no-room-above', r.top < 22);
+  };
+
+  type XY = { x: number; y: number };
+  interface Capture {
+    el: Element;
+    anchor: Anchor;
+    range: Range | null;
+    /** Taken at capture: where the comment will be saved. */
+    home: Home;
+  }
+
+  const SKIP_TEXT = new Set(['script', 'style', 'noscript', 'template']);
+  const textFilter = (n: Node) =>
+    n.nodeType === Node.TEXT_NODE || (n as Element).localName === 'br'
+      ? NodeFilter.FILTER_ACCEPT
+      : SKIP_TEXT.has((n as Element).localName)
+        ? NodeFilter.FILTER_REJECT
+        : NodeFilter.FILTER_SKIP;
+  const BLOCK_TAGS = new Set(
+    'address article aside blockquote caption dd details dialog div dl dt fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 header hr li main nav ol p pre section summary table tbody td tfoot th thead tr ul'.split(
+      ' ',
+    ),
+  );
+  /** Walks text nodes and `<br>` elements. */
+  const textWalker = (root: Node) =>
+    docFor(root).createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, textFilter);
+
+  /** Says, text node by text node, whether the markup breaks the line before it.
+   *  Tags, not computed styles, so a quote reads the same at every width. */
+  function lineBreaks() {
+    const blocks = new Map<Element | null, Element | null>();
+    const blockOf = (t: Text) => {
+      const p = t.parentElement;
+      if (!blocks.has(p)) {
+        let el = p;
+        while (el && el !== t.ownerDocument.body && !BLOCK_TAGS.has(el.localName))
+          el = el.parentElement;
+        blocks.set(p, el);
+      }
+      return blocks.get(p)!;
+    };
+    let prev: Element | null | undefined;
+    let br = false;
+    return {
+      br: () => void (br = true),
+      before(t: Text): boolean {
+        const block = blockOf(t);
+        const out = br || (prev !== undefined && block !== prev);
+        prev = block;
+        br = false;
+        return out;
+      },
+    };
+  }
+
+  function scopeText(scope: Element): { nodes: Text[]; flat: FlatText } | null {
+    const nodes: Text[] = [];
+    const breaks: boolean[] = [];
+    const lines = lineBreaks();
+    let n = 0;
+    const w = textWalker(scope);
+    for (let x = w.nextNode(); x; x = w.nextNode()) {
+      if (x.nodeType !== Node.TEXT_NODE) {
+        lines.br();
+        continue;
+      }
+      const t = x as Text;
+      n += t.data.length;
+      if (n > SCAN_MAX) return null;
+      breaks.push(lines.before(t));
+      nodes.push(t);
+    }
+    return {
+      nodes,
+      flat: flatten(
+        nodes.map((t) => t.data),
+        breaks,
+      ),
+    };
+  }
+
+  /** The selection in `doc`, else in the document that has focus. */
+  const liveRange = (doc?: Document | null): Range | null => {
+    const sel = (doc ?? deepActive()?.ownerDocument ?? document).getSelection();
+    if (!sel || !sel.rangeCount || sel.isCollapsed) return null;
+    const r = sel.getRangeAt(0);
+    return host.contains(r.startContainer) || host.contains(r.endContainer) ? null : r;
+  };
+  const unselect = (r: Range) => docFor(r.startContainer).getSelection()?.removeAllRanges();
+
+  const blockAncestor = (node: Node): Element | null => {
+    let el = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+    while (el && el !== el.ownerDocument.body && /^(inline|contents)$/.test(styleOf(el).display))
+      el = el.parentElement;
+    return el;
+  };
+
+  function flatAt(nodes: Text[], flat: FlatText, container: Node, offset: number): number {
+    const k = nodes.indexOf(container as Text);
+    if (k >= 0) return flat.toFlat(k, offset);
+    const probe = docFor(container).createRange();
+    probe.setStart(container, offset);
+    const next = nodes.findIndex((t) => probe.comparePoint(t, 0) >= 0);
+    return next >= 0 ? flat.toFlat(next, 0) : flat.text.length;
+  }
+
+  const fractionIn = (el: Element, x: number, y: number) => {
+    const r = boxOf(el);
+    if (!r.width || !r.height) return null;
+    const f = (v: number) => Math.round(Math.min(1, Math.max(0, v)) * 1e4) / 1e4;
+    return { x: f((x - r.left) / r.width), y: f((y - r.top) / r.height) };
+  };
+
+  function quoteAt(range: Range, x: number, y: number): Capture | null {
+    const scope = blockAncestor(range.commonAncestorContainer);
+    const selector = scope ? cssPath(scope) : '';
+    const scanned = scope && selector ? scopeText(scope) : null;
+    if (!scope || !scanned) return null;
+    const { nodes, flat } = scanned;
+    const quote = captureQuote(
+      flat.text,
+      flatAt(nodes, flat, range.startContainer, range.startOffset),
+      flatAt(nodes, flat, range.endContainer, range.endOffset),
+    );
+    if (!quote) return null;
+    return {
+      el: scope,
+      anchor: { kind: 'text', selector, quote, point: fractionIn(scope, x, y) },
+      range: range.cloneRange(),
+      home: homeOf(scope.ownerDocument),
+    };
+  }
+  const elementAt = (el: Element, x: number, y: number): Capture => {
+    const selector = cssPath(el);
+    const anchor: Anchor = selector
+      ? { kind: 'element', selector, point: fractionIn(el, x, y) }
+      : { kind: 'page' };
+    return { el, anchor, range: null, home: homeOf(el.ownerDocument) };
+  };
+
+  function caretAfter(range: Range): XY | null {
+    const end = range.cloneRange();
+    end.collapse(false);
+    const caret = boxesOf(end)[0];
+    const r = caret?.height
+      ? caret
+      : boxesOf(range)
+          .filter((b) => b.height)
+          .pop();
+    return r ? { x: r.right, y: r.top } : null;
+  }
+
+  // Gesture contract: a click collapses the selection before `click` fires, so
+  // mousedown keeps a copy; a drag-select opens compose on mouseup and its
+  // trailing click is swallowed. Each gesture opens at most one compose.
+  let snapshot: Range | null = null;
+  let swallowClick = false;
+  const startCompose = (hit: Capture, x: number, y: number) => {
+    if (!openCompose(hit, x, y, 'keep-picking')) return false;
+    setPick(false);
+    return true;
+  };
+  const onDown = (e: MouseEvent) => {
+    pressing = true;
+    swallowClick = false;
+    snapshot =
+      picking && !e.composedPath().includes(host)
+        ? (liveRange(e.view?.document)?.cloneRange() ?? null)
+        : null;
+  };
+  const onUp = (e: MouseEvent) => {
+    pressing = false;
+    checkSelection();
+    if (!picking) return;
+    const at = pointOf(e);
+    const el = elAt(at);
+    const range = liveRange(el?.ownerDocument);
+    const hit = el && range?.intersectsNode(el) ? quoteAt(range, at.x, at.y) : null;
+    if (hit && startCompose(hit, at.x, at.y)) swallowClick = true;
   };
   const onClick = (e: MouseEvent) => {
+    if (swallowClick) {
+      swallowClick = false;
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (!picking) return;
-    const el = elAt(e.clientX, e.clientY);
+    const at = pointOf(e);
+    const el = elAt(at);
     if (!el) return;
     e.preventDefault();
     e.stopPropagation();
-    setPick(false);
-    openCompose(el, e.clientX, e.clientY);
+    const range = liveRange(el.ownerDocument) ?? snapshot;
+    snapshot = null;
+    const hit =
+      (range?.intersectsNode(el) && quoteAt(range, at.x, at.y)) || elementAt(el, at.x, at.y);
+    startCompose(hit, at.x, at.y);
+  };
+  const pickOrQuote = () => {
+    const range = picking ? null : liveRange();
+    const end = range && caretAfter(range);
+    const hit = range && end && quoteAt(range, end.x, end.y);
+    if (hit && end) startCompose(hit, end.x, end.y);
+    else setPick(!picking);
   };
 
+  type Bar =
+    | { kind: 'closed' }
+    | { kind: 'selection'; range: Range; step: 'actions' | 'emoji' }
+    | { kind: 'target'; thread: string; to: string; from: DOMRect };
+  let bar: Bar = { kind: 'closed' };
+  const coarse = matchMedia('(pointer: coarse)');
+  const lastLine = (r: Range) =>
+    boxesOf(r)
+      .filter((b) => b.width || b.height)
+      .pop() ?? null;
+
+  function closeBar() {
+    if (bar.kind === 'closed') return;
+    bar = { kind: 'closed' };
+    qbar.classList.remove('in', 'show');
+  }
+  function placeBar() {
+    if (bar.kind === 'closed') return;
+    const box = bar.kind === 'target' ? bar.from : lastLine(bar.range);
+    if (
+      !box ||
+      box.bottom < 0 ||
+      box.top > innerHeight ||
+      (bar.kind === 'selection' && !seenThrough(docFor(bar.range.startContainer), mid(box)))
+    )
+      return closeBar();
+    const w = qbar.offsetWidth;
+    const h = qbar.offsetHeight;
+    const right = innerWidth - (bar.kind === 'selection' && docked ? PANEL_W : 0);
+    // On touch the OS selection callout sits above the selection.
+    const below = bar.kind === 'target' || coarse.matches || box.top - h - 8 < 8;
+    const x = bar.kind === 'target' ? box.left - 4 : box.right - w / 2;
+    const top = below
+      ? Math.min(box.bottom + (coarse.matches ? 12 : 6), innerHeight - h - 8)
+      : box.top - h - 8;
+    qbar.style.left = `${Math.min(Math.max(8, x), right - w - 8)}px`;
+    qbar.style.top = `${top}px`;
+    qbar.style.setProperty('--qo', below ? 'center top' : 'center bottom');
+  }
+  function showBar(next: Exclude<Bar, { kind: 'closed' }>) {
+    const fresh = bar.kind === 'closed';
+    bar = next;
+    qbar.innerHTML = quickBarHtml(next.kind === 'selection' ? next.step : 'emoji');
+    qbar.classList.add('show');
+    placeBar();
+    if (fresh) requestAnimationFrame(() => bar.kind !== 'closed' && qbar.classList.add('in'));
+  }
+
+  const EDITABLE = 'input, textarea, select, [contenteditable]:not([contenteditable="false"])';
+  function barSelection(): Range | null {
+    if (hidden || collapsed || picking) return null;
+    const range = liveRange();
+    if (!range || !range.toString().trim()) return null;
+    const active = deepActive() as HTMLElement | null;
+    if (active?.matches(EDITABLE) || active?.isContentEditable) return null;
+    const node = range.commonAncestorContainer;
+    const el = (
+      node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement
+    ) as HTMLElement | null;
+    return !el || el.closest(EDITABLE) || el.isContentEditable ? null : range;
+  }
+  const sameRange = (a: Range, b: Range) =>
+    docFor(a.startContainer) === docFor(b.startContainer) &&
+    a.compareBoundaryPoints(Range.START_TO_START, b) === 0 &&
+    a.compareBoundaryPoints(Range.END_TO_END, b) === 0;
+  let pressing = false;
+  let selTimer: ReturnType<typeof setTimeout> | undefined;
+  function checkSelection() {
+    clearTimeout(selTimer);
+    selTimer = setTimeout(() => {
+      if (pressing || bar.kind === 'target') return;
+      const range = barSelection();
+      if (!range) return bar.kind === 'selection' ? closeBar() : undefined;
+      if (bar.kind === 'selection' && sameRange(bar.range, range)) return;
+      showBar({ kind: 'selection', range: range.cloneRange(), step: 'actions' });
+    }, 200);
+  }
+
+  async function reactOnPage(range: Range, emoji: Emoji) {
+    const end = caretAfter(range);
+    const hit = end && quoteAt(range, end.x, end.y);
+    if (!hit) return toast('Could not quote that selection');
+    unselect(range);
+    try {
+      await on(hit.home).act('create', {
+        text: '',
+        reaction: emoji,
+        page: hit.home.page,
+        route: hit.home.route,
+        ...anchorFields(hit.anchor),
+        ...elementFields(hit.el),
+      });
+    } catch {
+      toast('Could not add the reaction');
+    }
+  }
+
+  const reacting = new Set<string>();
+  async function setReaction(threadId: string, to: string, emoji: Emoji, how: 'add' | 'toggle') {
+    const t = threadById(threadId);
+    const target = t?.id === to ? t : t?.replies.find((r) => r.id === to);
+    if (!t || !target) return;
+    const mine = target.reactions.find((r) => r.emoji === emoji)?.mine ?? null;
+    const k = `${to}:${emoji}`;
+    if ((mine && how === 'add') || reacting.has(k)) return;
+    reacting.add(k);
+    try {
+      if (mine) await on(t).act('delete', { id: mine });
+      else await on(t).act('react', { id: to, emoji });
+    } catch {
+      toast(mine ? 'Could not remove the reaction' : 'Could not add the reaction');
+    } finally {
+      reacting.delete(k);
+    }
+  }
+
   function placePop(x: number, y: number) {
-    const w = 288,
-      px = Math.min(Math.max(8, x), innerWidth - w - 8),
-      py = Math.min(Math.max(8, y + 12), innerHeight - 260);
+    const w = 360;
+    const right = innerWidth - (docked ? PANEL_W : 0);
+    const px = Math.min(Math.max(8, x), right - w - 8);
+    const h = pop.offsetHeight || 220;
+    const py = Math.max(8, Math.min(y + 12, innerHeight - h - 8));
     pop.style.left = `${px}px`;
     pop.style.top = `${py}px`;
     pop.style.setProperty('--po', `${x - px}px ${y - py}px`);
@@ -604,225 +879,310 @@ interface BdDoc {
     pop.classList.add('show');
     requestAnimationFrame(() => pop.classList.add('in'));
   }
-  const closePop = () => {
+  function closePop() {
+    // A composer whose post is in flight stays open until the post settles.
+    if (pop.querySelector('[data-cancel]:disabled')) return;
+    if (pick && pop.contains(pick.ta)) closePicker();
+    const wasShowing = pop.classList.contains('show');
     pop.classList.remove('in');
-    popCloseTimer = setTimeout(() => pop.classList.remove('show'), 150);
+    popCloseTimer = setTimeout(() => pop.classList.remove('show'), 160);
+    const hadState = !!popThread || !!pendingRange;
+    popThread = null;
+    pendingRange = null;
+    if (armed && !panel.open) armed = null;
+    if (wasShowing && hadState) render();
+  }
+  const popHasUnsavedText = () =>
+    pop.classList.contains('in') &&
+    [...pop.querySelectorAll('textarea')].some(
+      (ta) => ta.value.trim() !== '' && ta.value !== ta.defaultValue,
+    );
+  let shakeTimer: ReturnType<typeof setTimeout> | undefined;
+  const nudge = () => {
+    pop.classList.remove('shake');
+    void pop.offsetWidth;
+    pop.classList.add('shake');
+    clearTimeout(shakeTimer);
+    shakeTimer = setTimeout(() => pop.classList.remove('shake'), 400);
+    pop.querySelector('textarea')?.focus();
   };
-
-  // ---- new draft popover ----------------------------------------------------
-  function openCompose(el: Element, x: number, y: number) {
-    pop.innerHTML = `<div class="ctx">draft · ${escapeHtml(labelOf(el))}</div>
-      <textarea placeholder="what about this element? (saved locally)"></textarea>
-      <div class="row"><button class="btn" data-cancel>cancel</button><button class="btn primary" data-save>save draft</button></div>`;
+  function showPop(html: string, x: number, y: number): boolean {
+    if (popHasUnsavedText()) {
+      nudge();
+      return false;
+    }
+    popThread = null;
+    if (pendingRange) {
+      pendingRange = null;
+      paint();
+    }
+    pop.innerHTML = html;
+    pop.classList.add('show');
     placePop(x, y);
     openPop();
+    return true;
+  }
+
+  function openCompose(
+    { el, anchor, range, home }: Capture,
+    x: number,
+    y: number,
+    after: 'keep-picking' | 'done',
+  ): boolean {
+    const q = anchor.kind === 'text' ? anchor.quote : null;
+    const opened = showPop(
+      `<div class="compose"><p class="ctx">New comment · ${q ? 'on the selected words' : anchor.kind === 'page' ? 'on the whole page' : escapeHtml(nameOf(el))}</p>${q ? quoteHtml(q, false, 200) : ''}
+      <div class="field"><textarea placeholder="Add a comment…" aria-label="Comment"></textarea></div>
+      <div class="bar"><button class="btn sm ghost" data-cancel>Cancel</button><button class="btn sm pri" data-post>Comment</button></div></div>`,
+      x,
+      y,
+    );
+    if (!opened) return false;
+    if (range) {
+      unselect(range);
+      pendingRange = range;
+      paint();
+    }
     const ta = pop.querySelector('textarea')!;
     ta.focus();
-    ta.addEventListener('input', () => autogrow(ta));
-    pop.querySelector<HTMLElement>('[data-cancel]')!.onclick = closePop;
-    pop.querySelector<HTMLElement>('[data-save]')!.onclick = () => {
-      const text = ta.value.trim();
-      if (!text) {
-        ta.focus();
-        return;
-      }
-      drafts.push({
-        id: `d-${Date.now().toString(36)}-${Math.floor(performance.now())}`,
-        text,
-        page: pageId(),
-        selector: cssPath(el),
-        label: labelOf(el),
-        textSnippet: clean(el.textContent ?? '', 140),
-        html: clean(el.outerHTML, 300),
-        dataAttrs: clean(
-          [...el.attributes]
-            .filter((a) => a.name.startsWith('data-'))
-            .map((a) => `${a.name}="${a.value}"`)
-            .join(' '),
-          200,
-        ),
-        createdAt: new Date().toISOString(),
-      });
-      saveDrafts();
-      closePop();
+    const cancel = pop.querySelector<HTMLButtonElement>('[data-cancel]')!;
+    cancel.onclick = closePop;
+    const send = pop.querySelector<HTMLButtonElement>('[data-post]')!;
+    const at: NewComment = {
+      page: home.page,
+      route: home.route,
+      anchor,
+      ...(anchor.kind === 'page' ? { label: '', textSnippet: '', html: '' } : elementFields(el)),
+    };
+    send.onclick = async () => {
+      if (!ta.value.trim()) return ta.focus();
+      const sent = await submitComment(
+        ta,
+        { send, cancel },
+        (args) => on(home).act('create', args),
+        at,
+      );
+      if (sent === 'failed') return toast('Comment not posted. Your text is still here.');
+      if (sent === 'skipped') return;
       render();
-      toast('draft saved — pick the next element · Esc exits');
-      // Stay in comment mode: keep picking until Esc (or the ✎ toggle) ends it.
+      closePop();
+      if (after === 'done') return toast('Comment posted');
+      toast('Comment posted. Click the next spot, or Esc to stop.');
       setPick(true);
     };
     ta.onkeydown = (ev) => {
-      if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey))
-        pop.querySelector<HTMLElement>('[data-save]')!.click();
+      if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) send.click();
       if (ev.key === 'Escape') closePop();
     };
+    return true;
   }
 
-  // ---- thread popover -------------------------------------------------------
-  function openThread(v: View, x: number, y: number) {
-    const head = `<div class="chead">${statusIcon(v.status)}${whoTag(v.author, v.email)}<span>· ${v.at}</span></div>`;
-    const body = `<div class="txt">${escapeHtml(v.text)}</div>`;
-    const replies = published
-      .filter((p) => String(p.parentId ?? '') === v.id && !p.deleted)
-      .map(
-        (r) =>
-          `<div class="reply"><div class="chead">${whoTag(String(r.createdBy ?? ''), String(r.createdByEmail ?? ''))}<span>· ${timeAgo(r.createdAt)}</span></div><div class="txt">${escapeHtml(String(r.text ?? ''))}</div></div>`,
-      )
-      .join('');
-    const threadHtml = replies ? `<div class="thread">${replies}</div>` : '';
-    const actions =
-      v.kind === 'draft'
-        ? `<div class="composebar"><div class="row"><button class="btn" data-del>delete draft</button><button class="btn" data-edit>edit</button><button class="btn primary" data-publish>publish</button></div></div>`
-        : `<div class="composebar"><textarea placeholder="reply…"></textarea><div class="row"><button class="btn" data-del>delete</button><button class="btn" data-res>${v.status === 'resolved' ? 'reopen' : 'resolve'}</button><button class="btn primary" data-reply>reply</button></div></div>`;
-    pop.innerHTML = `${head}${body}${threadHtml}${actions}`;
-    placePop(x, y);
-    openPop();
-    const ta = pop.querySelector('textarea');
-    if (ta) {
-      ta.addEventListener('input', () => autogrow(ta));
-      autogrow(ta);
-      // Same keyboard affordances as compose: Cmd/Ctrl+Enter sends, Esc closes.
-      ta.onkeydown = (ev) => {
-        if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey))
-          pop.querySelector<HTMLElement>('[data-reply]')!.click();
-        if (ev.key === 'Escape') closePop();
-      };
-    }
-    if (v.kind === 'draft') {
-      // Unrecoverable (local-only), so deletion takes an armed second click.
-      armConfirm(pop.querySelector<HTMLElement>('[data-del]')!, 'delete draft', () => {
-        drafts = drafts.filter((d) => d.id !== v.id);
-        saveDrafts();
-        closePop();
-        render();
-        toast('draft deleted');
-      });
-      pop.querySelector<HTMLElement>('[data-edit]')!.onclick = () => openDraftEdit(v.id, x, y);
-      pop.querySelector<HTMLElement>('[data-publish]')!.onclick = () => void publishDraft(v.id);
-    } else {
-      pop.querySelector<HTMLElement>('[data-reply]')!.onclick = async () => {
-        const text = ta!.value.trim();
-        if (!text) return;
-        try {
-          await action('reply', { id: v.id, text });
-          closePop();
-          toast('replied');
-        } catch {
-          toast('reply failed');
-        }
-      };
-      pop.querySelector<HTMLElement>('[data-res]')!.onclick = async () => {
-        try {
-          await action(v.status === 'resolved' ? 'reopen' : 'resolve', { id: v.id });
-          closePop();
-        } catch {
-          toast('failed');
-        }
-      };
-      pop.querySelector<HTMLElement>('[data-del]')!.onclick = async () => {
-        try {
-          await action('delete', { id: v.id });
-          closePop();
-        } catch {
-          toast('failed');
-        }
-      };
-    }
+  const threadOpts = (t: Thread, surface: 'panel' | 'pop') => ({
+    open: surface === 'pop' || panel.expanded?.id === t.id,
+    armed: armed === t.id,
+    since: surface === 'pop' ? popThread?.since : panel.expanded?.since,
+    lost: anchorLost(t.id),
+    me: me.email,
+    surface,
+    site: t.site === SITE ? '' : t.site,
+    listening: listeningOn(t.site),
+  });
+
+  function openThreadPop(t: Thread, at: DOMRect) {
+    if (!showPop(threadHtml(t, threadOpts(t, 'pop')), at.right + 4, at.top - 8)) return;
+    popThread = { id: t.id, since: t.seenAt };
+    armed = null;
+    if (t.unread) markRead(t.id);
+    render();
   }
 
-  // Editing gets its own clean compose-shaped view, never an input spliced
-  // into the thread bubble — that's the state tangle html-grab hit and undid.
-  function openDraftEdit(id: string, x: number, y: number) {
-    const d = drafts.find((it) => it.id === id);
-    if (!d) return;
-    pop.innerHTML = `<div class="ctx">editing draft · ${escapeHtml(d.label)}</div>
-      <textarea></textarea>
-      <div class="row"><button class="btn" data-cancel>cancel</button><button class="btn primary" data-save>save</button></div>`;
-    placePop(x, y);
-    openPop();
-    const ta = pop.querySelector('textarea')!;
-    ta.value = d.text;
+  // ---- @ picker -------------------------------------------------------------
+  let pick: {
+    ta: HTMLTextAreaElement;
+    start: number;
+    options: PickOption[];
+    index: number;
+  } | null = null;
+
+  function closePicker() {
+    if (!pick) return;
+    pick.ta.removeAttribute('aria-activedescendant');
+    pick = null;
+    picker.classList.remove('show');
+    picker.innerHTML = '';
+  }
+  function placePicker() {
+    if (!pick) return;
+    const box = (pick.ta.closest('.inp, .field') ?? pick.ta).getBoundingClientRect();
+    const w = Math.min(320, Math.max(240, box.width));
+    picker.style.width = `${w}px`;
+    const h = picker.offsetHeight;
+    const below = box.bottom + 4 + h <= innerHeight - 8;
+    picker.style.top = `${below ? box.bottom + 4 : Math.max(8, box.top - 4 - h)}px`;
+    picker.style.left = `${Math.min(Math.max(8, box.left), innerWidth - w - 8)}px`;
+  }
+  function drawPicker() {
+    if (!pick) return;
+    picker.innerHTML = pickerHtml(pick.options, pick.index);
+    picker.classList.add('show');
+    pick.ta.setAttribute('aria-activedescendant', `mp-${pick.index}`);
+    placePicker();
+    const on = picker.querySelector<HTMLElement>('.po.on');
+    if (!on) return;
+    const top = on.offsetTop;
+    const bottom = top + on.offsetHeight;
+    if (top < picker.scrollTop) picker.scrollTop = top;
+    else if (bottom > picker.scrollTop + picker.clientHeight)
+      picker.scrollTop = bottom - picker.clientHeight;
+  }
+  function updatePicker(ta: HTMLTextAreaElement) {
+    const q =
+      ta.selectionStart === ta.selectionEnd ? mentionQuery(ta.value, ta.selectionStart) : null;
+    if (!q) return closePicker();
+    searchPeople(q.query, ta);
+    const options = pickOptions(q.query, found.get(q.query) ?? [], me.email);
+    if (!options.length) return closePicker();
+    const kept = pick?.ta === ta && pick.start === q.start ? pick.index : 0;
+    if (pick && pick.ta !== ta) closePicker();
+    pick = { ta, start: q.start, options, index: Math.min(kept, options.length - 1) };
+    drawPicker();
+  }
+  function choosePick(i: number) {
+    const o = pick?.options[i];
+    if (!pick || !o) return;
+    const ta = pick.ta;
+    const handle = o.kind === 'agent' ? o.id : personHandle(o.person);
+    const next = insertMention(ta.value, pick.start, ta.selectionStart, handle);
+    closePicker();
+    ta.value = next.text;
     ta.focus();
-    autogrow(ta);
-    ta.addEventListener('input', () => autogrow(ta));
-    pop.querySelector<HTMLElement>('[data-cancel]')!.onclick = closePop;
-    pop.querySelector<HTMLElement>('[data-save]')!.onclick = () => {
-      const text = ta.value.trim();
-      if (!text) {
-        ta.focus();
-        return;
-      }
-      d.text = text;
-      saveDrafts();
-      closePop();
-      render();
-      toast('draft updated');
-    };
-    ta.onkeydown = (ev) => {
-      if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey))
-        pop.querySelector<HTMLElement>('[data-save]')!.click();
-      if (ev.key === 'Escape') closePop();
-    };
+    ta.setSelectionRange(next.caret, next.caret);
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  /** Picker keys win over every other handler while it is open. */
+  function pickerKey(e: KeyboardEvent): boolean {
+    if (!pick || e.isComposing || e.composedPath()[0] !== pick.ta) return false;
+    const n = pick.options.length;
+    const plain = !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      pick.index = (pick.index + (e.key === 'ArrowDown' ? 1 : -1) + n) % n;
+      drawPicker();
+    } else if ((e.key === 'Enter' || e.key === 'Tab') && plain) choosePick(pick.index);
+    else if (e.key === 'Escape') closePicker();
+    else return false;
+    e.preventDefault();
+    e.stopPropagation();
+    return true;
   }
 
-  async function publishDraft(id: string): Promise<boolean> {
-    const d = drafts.find((x) => x.id === id);
-    if (!d) return true; // already gone — nothing left to publish
+  function updateHint(ta: HTMLTextAreaElement) {
+    const box = ta.closest('.inp, .field');
+    if (!box) return;
+    const next = box.nextElementSibling;
+    const hint = next?.classList.contains('chint') ? next : null;
+    const site = threadById(ta.dataset.reply)?.site ?? SITE;
+    const text = composeHint(ta.value, listeningOn(site));
+    if (text && hint) hint.querySelector('span')!.textContent = text;
+    else if (text)
+      box.insertAdjacentHTML(
+        'afterend',
+        `<p class="chint" role="status">${icon('agent')}<span>${escapeHtml(text)}</span></p>`,
+      );
+    else hint?.remove();
+  }
+
+  function redraw(container: HTMLElement, html: string) {
+    const list = container.querySelector('.list');
+    const scroll = list?.scrollTop ?? 0;
+    const active = root.activeElement as HTMLTextAreaElement | null;
+    const focusKey = active && container.contains(active) ? active.dataset.keep : undefined;
+    const sel = focusKey ? [active!.selectionStart, active!.selectionEnd] : null;
+    container.innerHTML = html;
+    const newList = container.querySelector('.list');
+    if (newList) newList.scrollTop = scroll;
+    for (const ta of container.querySelectorAll<HTMLTextAreaElement>('textarea[data-keep]')) {
+      ta.value = buffers.get(ta.dataset.keep!) ?? '';
+      const send = ta.parentElement?.querySelector<HTMLButtonElement>('.send');
+      if (send) send.disabled = !ta.value.trim();
+      autogrow(ta);
+      updateHint(ta);
+      if (ta.dataset.keep === focusKey) {
+        ta.focus();
+        if (sel) ta.setSelectionRange(sel[0], sel[1]);
+        if (pick && !pick.ta.isConnected) pick.ta = ta;
+      }
+    }
+    if (pick && !pick.ta.isConnected) closePicker();
+    else if (pick) drawPicker();
+  }
+
+  async function sendReply(id: string) {
+    const k = `reply:${id}`;
+    const text = (buffers.get(k) ?? '').trim();
+    const t = threadById(id);
+    if (!text || !t) return;
     try {
-      await action('create', {
-        text: d.text,
-        page: d.page,
-        selector: d.selector,
-        label: d.label,
-        textSnippet: d.textSnippet,
-        html: d.html,
-      });
-      drafts = drafts.filter((x) => x.id !== id);
-      saveDrafts();
-      closePop();
-      toast('published');
+      await on(t).act('reply', { id, text });
+      buffers.delete(k);
       render();
-      return true;
     } catch {
-      toast('publish failed — draft kept');
-      return false;
+      toast('Reply failed. Your text is still here.');
     }
   }
 
-  async function publishAll(): Promise<void> {
-    let ok = 0,
-      failed = 0;
-    for (const d of [...drafts]) (await publishDraft(d.id)) ? ok++ : failed++;
+  async function setStatus(id: string, to: 'resolve' | 'reopen') {
+    const t = threadById(id);
+    if (!t) return;
+    try {
+      await on(t).act(to, { id });
+      if (to === 'resolve' && panel.expanded?.id === id) panel.expanded = null;
+      toast(to === 'resolve' ? 'Resolved' : 'Reopened');
+      render();
+    } catch {
+      toast(to === 'resolve' ? 'Could not resolve it' : 'Could not reopen it');
+    }
+  }
+
+  async function deleteThread(t: Thread) {
+    const { id } = t;
+    armed = null;
+    try {
+      await on(t).act('delete', { id });
+      if (panel.expanded?.id === id) panel.expanded = null;
+      if (popThread?.id === id) closePop();
+      toast('Deleted');
+      render();
+    } catch {
+      toast('Could not delete it');
+      render();
+    }
+  }
+
+  async function publishOldDrafts() {
+    const done = unsent.publish();
+    render();
+    const { posted, failed } = await done;
+    render();
     toast(
       failed
-        ? `published ${ok}/${ok + failed} — failed drafts kept`
-        : `published ${ok} draft${ok === 1 ? '' : 's'}`,
+        ? `${plural(failed, 'comment')} not posted. They are kept.`
+        : `Posted ${plural(posted, 'comment')}`,
     );
   }
 
   // ---- markdown export ------------------------------------------------------
-  function draftsMarkdown(): string {
-    let out = `# comment drafts on ${SITE}\n`;
-    for (const d of drafts) {
-      out += `\n## ${d.text}\n- page: \`${d.page}\`\n- selector: \`${d.selector}\`\n`;
-      if (d.textSnippet) out += `- text: "${d.textSnippet}"\n`;
-      if (d.dataAttrs) out += `- data: \`${d.dataAttrs}\`\n`;
-    }
-    return out;
-  }
-
-  /** The whole log — drafts and published, with status and replies. The widget
-   *  twin of `brisk plugin comments export`. */
-  function commentsMarkdown(): string {
-    let out = `# comments on ${SITE}\n`;
-    for (const v of views().filter((x) => !x.parentId)) {
-      out += `\n## [${v.kind === 'draft' ? 'draft' : v.status}] ${v.text}\n`;
-      out += `- by: ${v.author}\n- page: \`${v.page}\`\n`;
-      if (v.selector) out += `- selector: \`${v.selector}\`\n`;
-      for (const r of published.filter((p) => String(p.parentId ?? '') === v.id && !p.deleted))
-        out += `- reply (${String(r.createdBy ?? '')}): ${String(r.text ?? '')}\n`;
-    }
-    return out;
-  }
+  /** The whole log, with replies and reactions: one section per site in view,
+   *  each the twin of `brisk plugin comments export`. */
+  const commentsMarkdown = () =>
+    shown.sites
+      .map(
+        (site) =>
+          `# comments on ${site}\n${threads
+            .filter((t) => t.site === site)
+            .map((t) => `\n${threadMarkdown(t)}\n`)
+            .join('')}`,
+      )
+      .join('\n');
 
   // Clipboard writes reject on denied permission or an insecure context — fall
   // back to downloading the file so the export is never silently lost.
@@ -835,272 +1195,844 @@ interface BdDoc {
   }
   const clip = (name: string, text: string) =>
     navigator.clipboard.writeText(text).then(
-      () => toast('copied — paste to your agent'),
+      () => toast('Copied. Paste it to your agent.'),
       () => {
         download(name, text);
-        toast('clipboard blocked — downloaded instead');
+        toast('Clipboard blocked, so it downloaded instead');
       },
     );
 
-  // ---- render ---------------------------------------------------------------
-  const findTarget = (selector: string): Element | null => {
+  const findTarget = (from: Document, selector: string): Element | null => {
+    let el: Element | null = null;
+    let doc: Document | null = from;
     try {
-      return selector ? document.querySelector(selector) : null;
+      for (const part of selector.split(FRAME_SEP)) {
+        el = doc?.querySelector(part) ?? null;
+        doc = el && frameDoc(el);
+      }
     } catch {
       return null; // invalid selector
     }
+    return el;
   };
-  const placePin = (pin: HTMLElement, selector: string) => {
-    const r = findTarget(selector)?.getBoundingClientRect();
-    pin.style.left = `${(r?.left ?? 12) + 10}px`;
-    pin.style.top = `${(r?.top ?? 12) + 10}px`;
+  /** A hidden element keeps its box: a deck stacks every slide at inset:0 and
+   *  hides all but one with visibility/opacity, so its comments would otherwise
+   *  pin themselves over whatever slide you are reading. */
+  const onScreen = (el: Element): boolean => {
+    if (
+      typeof el.checkVisibility === 'function' &&
+      !el.checkVisibility({
+        contentVisibilityAuto: true,
+        opacityProperty: true,
+        visibilityProperty: true,
+        checkOpacity: true,
+        checkVisibilityCSS: true,
+      })
+    )
+      return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 || r.height > 0;
   };
 
-  /** Full rebuild — call when the data changes, not on scroll (rebuilding per
-   *  scroll event restarts the pin-in animation and churns the DOM). */
-  const pinRefs: { el: HTMLElement; selector: string }[] = [];
-  /** Comment number by id. Assigned chronologically over every top-level
-   *  comment (all pages, all statuses), so a comment keeps its number when the
-   *  filter changes or you navigate — the pin and the side panel always agree. */
-  let nums = new Map<string, number>();
-  function render() {
-    nums = new Map(
-      views()
-        .filter((v) => !v.parentId)
-        .sort((a, b) => (a.created < b.created ? -1 : 1))
-        .map((v, i) => [v.id, i + 1]),
-    );
-    pins.innerHTML = '';
-    pinRefs.length = 0;
-    for (const v of views().filter((v) => here(v) && !v.parentId && shown(v))) {
-      const target = findTarget(v.selector);
-      const pin = document.createElement('div');
-      pin.className = `pin ${v.kind === 'draft' ? 'draft' : v.status}${!target && v.selector ? ' detached' : ''}`;
-      pin.textContent = String(nums.get(v.id) ?? '');
-      placePin(pin, v.selector);
-      pin.onclick = (e) => {
-        e.stopPropagation();
-        openThread(v, e.clientX, e.clientY);
-      };
-      pins.appendChild(pin);
-      pinRefs.push({ el: pin, selector: v.selector });
+  type Placement =
+    | { kind: 'page'; at: XY }
+    | { kind: 'detached' }
+    | { kind: 'hidden' }
+    | { kind: 'text'; range: Range; at: XY }
+    | { kind: 'element'; at: XY };
+  interface Slot {
+    thread: Thread;
+    pin: HTMLButtonElement;
+    placement: Placement;
+  }
+  let slots = new Map<string, Slot>();
+  const anchorLost = (id: string) => {
+    const s = slots.get(id);
+    const p = s?.placement.kind;
+    return p === 'detached' || (p === 'element' && s!.thread.anchor.kind === 'text');
+  };
+
+  interface TextCache {
+    scope: Element;
+    range: Range | null;
+    mutatedSinceResolve: boolean;
+    scannedAt: number;
+  }
+  const textCache = new Map<string, TextCache>();
+  const LOST_QUOTE_RESCAN_MS = 1000;
+  let rescanTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function rangeStillReadsAs(range: Range, exact: string): boolean {
+    if (range.collapsed) return false;
+    const max = exact.length * 4 + 64;
+    const chunks: string[] = [];
+    const breaks: boolean[] = [];
+    const lines = lineBreaks();
+    let n = 0;
+    const w = textWalker(range.commonAncestorContainer);
+    w.currentNode = range.startContainer;
+    let t: Node | null =
+      range.startContainer.nodeType === Node.TEXT_NODE ? range.startContainer : w.nextNode();
+    for (; t; t = w.nextNode()) {
+      if (!range.intersectsNode(t)) {
+        if (range.comparePoint(t, 0) > 0) break;
+        continue;
+      }
+      if (t.nodeType !== Node.TEXT_NODE) {
+        lines.br();
+        continue;
+      }
+      const data = (t as Text).data;
+      const s = t === range.startContainer ? range.startOffset : 0;
+      const e = t === range.endContainer ? range.endOffset : data.length;
+      n += e - s;
+      if (n > max) return false;
+      breaks.push(lines.before(t as Text));
+      chunks.push(data.slice(s, e));
     }
-    pins.style.display = pinsHidden ? 'none' : '';
-    if (drawer.classList.contains('open')) renderPanel();
-    updateNub();
+    return flatten(chunks, breaks).text === exact;
   }
 
-  /** Scroll/resize path: move the existing pins, coalesced to one rAF. */
+  function quoteRange(id: string, scope: Element, q: Quote): Range | null {
+    let c = textCache.get(id);
+    if (!c || c.scope !== scope) {
+      c = { scope, range: null, mutatedSinceResolve: true, scannedAt: -Infinity };
+      textCache.set(id, c);
+    }
+    // Moving a node pulls a Range's endpoints out to its old parent, and the
+    // mutation records name only the parents, so check the endpoints too.
+    const held = (r: Range) => scope.contains(r.startContainer) && scope.contains(r.endContainer);
+    if (!c.mutatedSinceResolve && (!c.range || held(c.range))) return c.range;
+    if (c.range && held(c.range) && rangeStillReadsAs(c.range, q.exact)) {
+      c.mutatedSinceResolve = false;
+      return c.range;
+    }
+    const wait = c.scannedAt + LOST_QUOTE_RESCAN_MS - performance.now();
+    if (!c.range && wait > 0) {
+      rescanTimer ??= setTimeout(() => {
+        rescanTimer = undefined;
+        scheduleReposition();
+      }, wait);
+      return null;
+    }
+    c.mutatedSinceResolve = false;
+    c.scannedAt = performance.now();
+    c.range = null;
+    const scanned = scopeText(scope);
+    if (!scanned) return null;
+    const { nodes, flat } = scanned;
+    const hit = locateQuote(flat.text, q);
+    if (!hit) return null;
+    const s = flat.toRaw(hit.start, 'start');
+    const e = flat.toRaw(hit.end, 'end');
+    c.range = scope.ownerDocument.createRange();
+    c.range.setStart(nodes[s.chunk]!, s.offset);
+    c.range.setEnd(nodes[e.chunk]!, e.offset);
+    return c.range;
+  }
+
+  const PAGE_CORNER = { x: 12, y: 34 };
+  /** A framed page's whole-page comments pin at the frame's corner and hide with it. */
+  function pageCorner(h: Home): Placement {
+    if (h.doc === document) return { kind: 'page', at: PAGE_CORNER };
+    const o = originOf(h.doc);
+    const at = { x: o.x + PAGE_CORNER.x, y: o.y + PAGE_CORNER.y };
+    return seenThrough(h.doc, at) ? { kind: 'page', at } : { kind: 'hidden' };
+  }
+  /** A page can be on screen more than once (two tabs, one hidden): the first
+   *  mount that shows the target wins. */
+  function place(t: Thread): Placement {
+    let resolved = false;
+    for (const h of homesOf(t)) {
+      const p = placeIn(t, h);
+      if (p.kind !== 'hidden' && p.kind !== 'detached') return p;
+      resolved ||= p.kind === 'hidden';
+    }
+    if (resolved || !homesOf(t).length) return { kind: 'hidden' };
+    textCache.delete(t.id);
+    return { kind: 'detached' };
+  }
+  function placeIn(t: Thread, h: Home): Placement {
+    const a = t.anchor;
+    if (a.kind === 'page') return pageCorner(h);
+    const el = findTarget(h.doc, a.selector);
+    if (!el) return { kind: 'detached' };
+    if (!onScreen(el)) return { kind: 'hidden' };
+    const seen = (at: XY) => seenThrough(el.ownerDocument, at);
+    if (a.kind === 'text') {
+      const range = quoteRange(t.id, el, a.quote);
+      if (range) {
+        const end = caretAfter(range);
+        const at = end && { x: end.x - 4, y: end.y + 3 };
+        return at && seen(at) ? { kind: 'text', range, at } : { kind: 'hidden' };
+      }
+    }
+    const r = boxOf(el);
+    const at = a.point
+      ? { x: r.left + a.point.x * r.width, y: r.top + a.point.y * r.height }
+      : { x: r.right - 11, y: r.top + 11 };
+    return seen(at) ? { kind: 'element', at } : { kind: 'hidden' };
+  }
+  const CORNER_STEP = 28;
+  const applyPin = (pin: HTMLElement, p: Placement, nth: number, rows: number) => {
+    pin.classList.toggle('detached', p.kind === 'detached');
+    pin.style.display = p.kind === 'hidden' ? 'none' : '';
+    pin.title =
+      (pin.dataset.tip ?? '') + (p.kind === 'detached' ? ' · not found on this page' : '');
+    const at = p.kind === 'hidden' || p.kind === 'detached' ? PAGE_CORNER : p.at;
+    const row = nth < 0 ? 0 : nth % rows;
+    const col = nth < 0 ? 0 : Math.floor(nth / rows);
+    pin.style.left = `${at.x + col * CORNER_STEP}px`;
+    pin.style.top = `${at.y + row * CORNER_STEP}px`;
+  };
+  /** Whole-page and detached pins share the top page's corner, so they stack down
+   *  from it, in columns once a column fills the viewport. */
+  function applyPins() {
+    const rows = Math.max(1, Math.floor((innerHeight - PAGE_CORNER.y - 22) / CORNER_STEP));
+    let n = 0;
+    for (const { pin, placement: p } of slots.values()) {
+      const corner = p.kind === 'detached' || (p.kind === 'page' && p.at === PAGE_CORNER);
+      applyPin(pin, p, corner ? n++ : -1, rows);
+    }
+  }
+
+  const focusedId = () => popThread?.id ?? (panel.open ? panel.expanded?.id : undefined) ?? '';
+
+  function renderPins() {
+    const next = new Map<string, Slot>();
+    for (const t of threads) {
+      if (rankOf(t) < 0 || !pinShown(t, panel.filter)) continue;
+      let s = slots.get(t.id);
+      if (!s) {
+        const pin = document.createElement('button');
+        pin.dataset.act = 'pin';
+        pin.dataset.id = t.id;
+        pins.appendChild(pin);
+        s = { thread: t, pin, placement: { kind: 'hidden' } };
+      }
+      s.thread = t;
+      const { pin } = s;
+      pin.className = [
+        'pin',
+        t.reaction ? 'reaction' : '',
+        t.status !== 'open' ? t.status : t.unread ? '' : 'read',
+        t.id === focusedId() ? 'on' : '',
+        pin.classList.contains('flash') ? 'flash' : '',
+      ]
+        .filter(Boolean)
+        .join(' ');
+      pin.textContent = t.reaction ?? String(t.num);
+      pin.dataset.tip = `${t.site === SITE ? '' : `${t.site} `}#${t.num} · ${t.author}${t.reaction ? ` reacted ${t.reaction}` : ` · ${clean(t.text, 60)}`}`;
+      const kind = t.reaction ? `reaction ${t.reaction}` : 'comment';
+      pin.setAttribute(
+        'aria-label',
+        `${t.unread ? `Unread ${kind}` : kind[0]!.toUpperCase() + kind.slice(1)} ${t.num} by ${t.author}`,
+      );
+      s.placement = place(t);
+      next.set(t.id, s);
+    }
+    for (const [id, s] of slots) if (!next.has(id)) s.pin.remove();
+    slots = next;
+    applyPins();
+    for (const id of textCache.keys()) if (!slots.has(id)) textCache.delete(id);
+    pins.style.display = pinsHidden ? 'none' : '';
+  }
+
+  const flash = (id: string) => {
+    const pin = slots.get(id)?.pin;
+    if (!pin || reducedMotion.matches) return;
+    pin.classList.remove('flash');
+    void pin.offsetWidth;
+    pin.classList.add('flash');
+    setTimeout(() => pin.classList.remove('flash'), 1900);
+  };
+
+  const targetOf = (t: Thread): Element | null => {
+    const a = t.anchor;
+    if (a.kind === 'page') return null;
+    const found = homesOf(t).flatMap((h) => findTarget(h.doc, a.selector) ?? []);
+    return found.find(onScreen) ?? found[0] ?? null;
+  };
+  function revealOnPage(t: Thread) {
+    const s = slots.get(t.id);
+    const target = targetOf(t);
+    const box =
+      s?.placement.kind === 'text'
+        ? shift(s.placement.range.getBoundingClientRect(), docFor(s.placement.range.startContainer))
+        : target && boxOf(target);
+    const off =
+      box &&
+      (box.bottom < 0 ||
+        box.top > innerHeight ||
+        s?.placement.kind === 'hidden' ||
+        (target && !seenThrough(target.ownerDocument, mid(box))));
+    if (off && target)
+      target.scrollIntoView({
+        block: 'center',
+        behavior: reducedMotion.matches ? 'auto' : 'smooth',
+      });
+    setTimeout(() => flash(t.id), off ? 450 : 0);
+  }
+
+  type Marks = { all: Highlight; focus: Highlight; sheet: CSSStyleSheet };
+  /** Highlights and their sheet belong to one window, so each frame gets its own. */
+  const markSets = new WeakMap<Document, Marks | null>();
+  function marksIn(doc: Document): Marks | null {
+    if (markSets.has(doc)) return markSets.get(doc)!;
+    let m: Marks | null = null;
+    try {
+      const w = doc.defaultView as (Window & typeof globalThis) | null;
+      if (w?.CSS.highlights && typeof w.Highlight === 'function') {
+        const sheet = new w.CSSStyleSheet();
+        sheet.replaceSync(HIGHLIGHT_CSS);
+        m = { all: new w.Highlight(), focus: new w.Highlight(), sheet };
+      }
+    } catch (err) {
+      console.warn('[comments] highlights unavailable:', err);
+    }
+    markSets.set(doc, m);
+    return m;
+  }
+  let pendingRange: Range | null = null;
+
+  function paint() {
+    const live = new Map<Document, Marks>();
+    for (const doc of pageDocs()) {
+      const m = marksIn(doc);
+      if (!m) continue;
+      try {
+        const { all, focus, sheet } = m;
+        const highlights = (doc.defaultView as Window & typeof globalThis).CSS.highlights;
+        // A page may replace these wholesale; put ours back.
+        if (!doc.adoptedStyleSheets.includes(sheet))
+          doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, sheet];
+        if (highlights.get('brisk-comment') !== all) highlights.set('brisk-comment', all);
+        if (highlights.get('brisk-comment-focus') !== focus)
+          highlights.set('brisk-comment-focus', focus);
+        all.clear();
+        focus.clear();
+        live.set(doc, m);
+      } catch (err) {
+        markSets.set(doc, null);
+        console.warn('[comments] highlights disabled:', err);
+      }
+    }
+    const add = (r: Range, which: 'all' | 'focus') =>
+      live.get(docFor(r.startContainer))?.[which].add(r);
+    if (hidden || collapsed) return;
+    if (pendingRange) add(pendingRange, 'focus');
+    if (pinsHidden) return;
+    const focused = focusedId();
+    for (const s of slots.values()) {
+      if (s.placement.kind !== 'text' || s.thread.status !== 'open') continue;
+      add(s.placement.range, s.thread.id === focused ? 'focus' : 'all');
+    }
+  }
+
+  // ---- render -----------------------------------------------------------------
+  function render() {
+    shown = view();
+    syncSites(shown);
+    threads = shown.sites.flatMap((site) => on({ site }).threads());
+    updateListening(shown);
+    if (panel.expanded && !threadById(panel.expanded.id)) panel.expanded = null;
+    renderPins();
+    paint();
+    if (panel.open) renderPanel();
+    if (popThread) {
+      const t = threadById(popThread.id);
+      if (t) redraw(pop, threadHtml(t, threadOpts(t, 'pop')));
+      else closePop();
+    }
+    updateBadges();
+    for (const id of [popThread?.id, panel.open ? panel.expanded?.id : undefined]) {
+      const t = threadById(id);
+      if (t?.unread) markRead(t.id);
+    }
+  }
+
+  let inView = new Set<string>();
+  /** Tells each site whether it is in view, so only those keep a socket open. */
+  function syncSites(v: View) {
+    for (const site of inView) if (!v.sites.includes(site)) sites.get(site)?.watch(false);
+    for (const site of v.sites) on({ site }).watch(true);
+    inView = new Set(v.sites);
+  }
+
+  /** Scroll/resize path: move the existing pins, coalesced to one rAF. A changed
+   *  view (a frame came, went or navigated) renders instead. */
   let repositionQueued = false;
   const scheduleReposition = () => {
     if (repositionQueued) return;
     repositionQueued = true;
     requestAnimationFrame(() => {
       repositionQueued = false;
-      for (const { el, selector } of pinRefs) placePin(el, selector);
+      wire();
+      if (view().key !== shown.key) render();
+      else {
+        for (const s of slots.values()) s.placement = place(s.thread);
+        applyPins();
+      }
+      if (bar.kind === 'selection') placeBar();
+      paint();
     });
   };
 
-  /* Badge fill mirrors the pins (drafts are the dashed-outline .draft class,
-     handled in markup): accent = open, dim = resolved, red = deleted. */
-  const badgeColor = (v: View) =>
-    v.status === 'resolved'
-      ? 'var(--ink-dim)'
-      : v.status === 'deleted'
-        ? 'var(--warn)'
-        : 'var(--accent)';
-
-  const EYE = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.6"/></svg>`;
-  const EYE_OFF = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.6"/><line x1="4" y1="20" x2="20" y2="4"/></svg>`;
-
   function renderPanel() {
-    const chips = (['open', 'resolved', 'deleted', 'all'] as Status[])
-      .map((s) => `<button class="btn ${s === filter ? 'on' : ''}" data-f="${s}">${s}</button>`)
-      .join('');
-    const rows = views()
-      .filter((v) => !v.parentId && shown(v))
-      .map(
-        (v) =>
-          `<div class="item" data-id="${escapeHtml(v.id)}" data-kind="${v.kind}"><div class="txt">${v.kind === 'draft' ? `<span class="num draft">${nums.get(v.id) ?? ''}</span>` : `<span class="num" style="background:${badgeColor(v)}">${nums.get(v.id) ?? ''}</span>`}<span>${escapeHtml(v.text.slice(0, 90))}</span></div><div class="meta">${whoTag(v.author, v.email)} · ${v.kind === 'draft' ? 'draft' : v.status} · ${escapeHtml(v.page)}</div></div>`,
-      )
-      .join('');
-    const drafts0 = drafts.length;
-    drawer.innerHTML = `<div class="dhead">
-        <span class="title">Comments</span>
-        <button class="btn" data-pins aria-label="toggle numbers" data-tip="${pinsHidden ? 'show numbers' : 'hide numbers'}">${pinsHidden ? EYE_OFF : EYE}</button>
-        <button class="btn" data-close aria-label="close">✕</button>
-        <div class="seg">${chips}</div>
-      </div>
-      <div class="list">${rows || `<div class="empty">no ${filter} comments</div>`}</div>
-      <div class="dfoot"><button class="btn" data-copyall data-tip="everything as markdown">copy all</button>${drafts0 ? `<button class="btn" data-copy data-tip="your unpublished drafts as markdown">copy ${drafts0} draft${drafts0 === 1 ? '' : 's'}</button><button class="btn primary" data-puball>publish all</button>` : ''}</div>`;
-    drawer.querySelector<HTMLElement>('[data-close]')!.onclick = toggleDrawer;
-    drawer.querySelectorAll<HTMLElement>('[data-f]').forEach((b) => {
-      b.onclick = () => {
-        filter = b.dataset.f as Status;
-        localStorage.setItem(key('filter'), filter);
-        render();
-      };
-    });
-    // Pin visibility only — the toolbar keeps its own minimize/hide controls.
-    drawer.querySelector<HTMLElement>('[data-pins]')!.onclick = () => {
-      pinsHidden = !pinsHidden;
-      localStorage.setItem(key('pins'), pinsHidden ? '1' : '0');
-      render();
-    };
-    drawer.querySelector<HTMLElement>('[data-copyall]')!.onclick = () =>
-      void clip(`comments-${SITE}.md`, commentsMarkdown());
-    const copy = drawer.querySelector<HTMLElement>('[data-copy]');
-    if (copy) copy.onclick = () => void clip(`comment-drafts-${SITE}.md`, draftsMarkdown());
-    const puball = drawer.querySelector<HTMLElement>('[data-puball]');
-    if (puball) puball.onclick = () => void publishAll();
-    drawer.querySelectorAll<HTMLElement>('.item').forEach((item) => {
-      item.onclick = () => {
-        const v = views().find((x) => x.id === item.dataset.id && x.kind === item.dataset.kind);
-        if (!v) return;
-        let target: Element | null = null;
-        try {
-          target = v.selector ? document.querySelector(v.selector) : null;
-        } catch {
-          /* ignore */
-        }
-        target?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        const r = target?.getBoundingClientRect();
-        openThread(v, r?.left ?? innerWidth / 2, r?.top ?? innerHeight / 2);
-      };
-    });
+    const view = panelView(threads, panel, rankOf);
+    redraw(
+      panelEl,
+      panelHtml(view, panel, {
+        site: SITE,
+        picking,
+        oldDrafts: unsent.html(),
+        thread: (t) => threadOpts(t, 'panel'),
+        mentions: mentionItems && {
+          on: mentionsView,
+          unread: unreadMentionCount(mentionItems),
+          items: mentionItems,
+        },
+      }),
+    );
+  }
+  const rowOf = (id: string) =>
+    panelEl.querySelector<HTMLElement>(`.th[data-id="${CSS.escape(id)}"]`);
+
+  function setPanelOpen(open: boolean) {
+    if (open && popThread) {
+      const t = threadById(popThread.id);
+      if (t) panel.expanded = { id: t.id, since: popThread.since, wasUnread: false };
+      closePop();
+    }
+    panel.open = open;
+    remember('panel', open ? '1' : '0');
+    if (!open) {
+      panel.expanded = null;
+      armed = null;
+      if (pick && panelEl.contains(pick.ta)) closePicker();
+    } else void refreshMentions();
+    panelEl.classList.toggle('open', open);
+    layer.classList.toggle('panel-open', open);
+    applyDock();
+    render();
+    if (open)
+      panelEl.querySelector<HTMLElement>('[data-act="close"]')?.focus({ preventScroll: true });
   }
 
-  let drawerOpen = false;
-  function toggleDrawer() {
-    drawerOpen = !drawerOpen;
-    renderPanel();
-    drawer.classList.toggle('open', drawerOpen);
-    // The toolbar yields the bottom-right corner to the drawer's action footer.
-    layer.classList.toggle('drawer-open', drawerOpen);
+  function setFilter(f: Filter) {
+    panel.filter = f;
+    remember('filter', f);
+    armed = null;
+    render();
   }
+
+  function setMentionsView(on: boolean) {
+    mentionsView = on;
+    remember('view', on ? 'mentions' : 'threads');
+  }
+
+  function expand(id: string) {
+    const t = threadById(id);
+    if (!t) return;
+    setMentionsView(false);
+    if (!matches(t, panel.filter, null)) setFilter(t.status);
+    if (panel.scope === 'page' && rankOf(t) < 0) {
+      panel.scope = 'site';
+      remember('scope', 'site');
+    }
+    panel.expanded = { id, since: t.seenAt, wasUnread: t.unread };
+    armed = null;
+    if (t.unread) markRead(id);
+    render();
+    rowOf(id)?.scrollIntoView({ block: 'nearest' });
+  }
+  const collapse = () => {
+    panel.expanded = null;
+    armed = null;
+    render();
+  };
+
+  const wide = matchMedia(`(min-width: ${DOCK_MIN}px)`);
+  let docked: { value: string; priority: string; hadStyle: boolean } | null = null;
+  function applyDock() {
+    const want = panel.open && wide.matches && !hidden && !collapsed;
+    const html = document.documentElement;
+    if (want && !docked) {
+      docked = {
+        value: html.style.getPropertyValue('margin-right'),
+        priority: html.style.getPropertyPriority('margin-right'),
+        hadStyle: html.hasAttribute('style'),
+      };
+      html.style.setProperty('margin-right', `${PANEL_W}px`, 'important');
+    } else if (!want && docked) {
+      if (docked.value) html.style.setProperty('margin-right', docked.value, docked.priority);
+      else html.style.removeProperty('margin-right');
+      if (!docked.hadStyle && !html.style.length) html.removeAttribute('style');
+      docked = null;
+    }
+    layer.classList.toggle('docked', !!docked);
+    scheduleReposition();
+  }
+  wide.addEventListener('change', applyDock);
+
+  let menuOpen: { items: () => MenuItem[]; head?: () => string } | null = null;
+  function closeMenu() {
+    if (!menuOpen) return;
+    menuOpen = null;
+    menu.classList.remove('in');
+    setTimeout(() => !menuOpen && menu.classList.remove('show'), 140);
+  }
+  function drawMenu() {
+    if (menuOpen) menu.innerHTML = menuHtml(menuOpen.items(), menuOpen.head?.());
+  }
+  function openMenu(items: () => MenuItem[], from: HTMLElement, head?: () => string) {
+    menuOpen = { items, head };
+    drawMenu();
+    const r = from.getBoundingClientRect();
+    const above = r.top > innerHeight / 2;
+    Object.assign(menu.style, {
+      right: `${Math.max(8, innerWidth - r.right)}px`,
+      top: above ? 'auto' : `${r.bottom + 4}px`,
+      bottom: above ? `${innerHeight - r.top + 8}px` : 'auto',
+    });
+    menu.style.setProperty('--mo', above ? 'bottom right' : 'top right');
+    menu.classList.add('show');
+    requestAnimationFrame(() => menu.classList.add('in'));
+  }
+  const toggleMenu = (items: () => MenuItem[], from: HTMLElement, head?: () => string) =>
+    menuOpen ? closeMenu() : openMenu(items, from, head);
+
+  const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? '' : 's'}`;
+  const commandItems = (fromPanel: boolean) => (): MenuItem[] => [
+    ...(fromPanel
+      ? []
+      : ([
+          { act: 'pick', label: 'New comment', icon: 'comment' },
+          { act: 'panel', label: panel.open ? 'Close comments' : 'Open comments', icon: 'panel' },
+          'sep',
+        ] as MenuItem[])),
+    { act: 'copy-all', label: 'Copy all as Markdown', icon: 'copy' },
+    'sep',
+    pinsHidden
+      ? { act: 'toggle-pins', label: 'Show pins', icon: 'eye' }
+      : { act: 'toggle-pins', label: 'Hide pins', icon: 'eyeOff' },
+    ...(fromPanel ? [] : ([{ act: 'min', label: 'Minimize', icon: 'minimize' }] as MenuItem[])),
+    { act: 'hide', label: 'Hide until Shift+C', icon: 'hide' },
+  ];
+  const commandHead = () => menuHead(shown.sites.join(' + '), threads);
+  const statusItems = (): MenuItem[] => {
+    const counts = panelView(threads, panel, rankOf).filterCounts;
+    return (['resolved', 'deleted'] as const).map((f) => ({
+      act: 'filter',
+      v: f,
+      label: f === 'resolved' ? 'Resolved' : 'Deleted',
+      icon: f === 'resolved' ? 'check' : 'trash',
+      k: String(counts[f]),
+      on: panel.filter === f,
+    }));
+  };
 
   // ---- minimize / hide / restore --------------------------------------------
   // Minimize collapses to a small bubble that's always visible — click it to
   // reopen. Shift+C fully hides everything (bubble included) for clean shots.
-  function updateNub() {
-    const open = views().filter((v) => !v.parentId && v.status === 'open').length;
-    nub.textContent = open > 0 ? String(open) : '✎';
-    nub.setAttribute(
-      'data-tip',
-      open > 0 ? `${open} open comment${open === 1 ? '' : 's'}` : 'Comments',
-    );
+  function updateBadges() {
+    const unread = threads.filter((t) => t.unread && rankOf(t) >= 0).length;
+    const old = unsent.count();
+    const n = unread + old;
+    const tagged = mentionItems ? unreadMentionCount(mentionItems) : 0;
+    badge.hidden = n === 0;
+    badge.textContent = String(n);
+    mbtn.hidden = !mentionItems;
+    mbadge.hidden = tagged === 0;
+    mbadge.textContent = String(tagged);
+    mbtn.setAttribute('data-tip', tagged ? plural(tagged, 'unread mention') : 'Mentions');
+    nub.classList.toggle('has', n > 0);
+    nub.innerHTML =
+      (n > 0 ? String(n) : icon('comment')) +
+      (tagged ? `<span class="badge">@${tagged}</span>` : '');
+    const tip = [
+      unread ? plural(unread, 'unread comment') : '',
+      old ? plural(old, 'unsent comment') : '',
+      tagged ? plural(tagged, 'unread mention') : '',
+    ].filter(Boolean);
+    nub.setAttribute('data-tip', tip.join(' · ') || 'Comments');
+  }
+  function setCollapsed(on: boolean) {
+    collapsed = on;
+    remember('collapsed', on ? '1' : '0');
+    applyCollapsed();
   }
   function applyCollapsed() {
     layer.classList.toggle('collapsed', collapsed);
+    closeBar();
     if (collapsed) {
       closePop();
-      if (drawerOpen) toggleDrawer();
+      if (panel.open) setPanelOpen(false);
     }
-    updateNub();
+    applyDock();
+    paint();
   }
   function applyHidden() {
     host.style.display = hidden ? 'none' : '';
+    closeBar();
+    applyDock();
+    paint();
   }
-  const fab = $('fab');
-  fab.querySelector<HTMLElement>('[data-act="pick"]')!.onclick = () => setPick(!picking);
-  fab.querySelector<HTMLElement>('[data-act="log"]')!.onclick = toggleDrawer;
-  fab.querySelector<HTMLElement>('[data-act="min"]')!.onclick = () => {
-    collapsed = true;
-    localStorage.setItem(key('collapsed'), '1');
-    applyCollapsed();
-  };
-  nub.onclick = () => {
-    collapsed = false;
-    localStorage.setItem(key('collapsed'), '0');
-    applyCollapsed();
+  const togglePins = () => {
+    pinsHidden = !pinsHidden;
+    remember('pins', pinsHidden ? '1' : '0');
+    render();
   };
 
-  // ---- right-click command menu ---------------------------------------------
-  let menuOpen = false;
-  function closeMenu() {
-    if (!menuOpen) return;
-    menuOpen = false;
-    menu.classList.remove('in');
-    setTimeout(() => menu.classList.remove('show'), 140);
+  /** Opens a thread on this screen in the panel, showing the widget if it was hidden. */
+  function showThread(t: Thread) {
+    if (hidden) {
+      hidden = false;
+      remember('hidden', '0');
+      applyHidden();
+    }
+    if (collapsed) setCollapsed(false);
+    if (!panel.open) setPanelOpen(true);
+    expand(t.id);
+    if (rankOf(t) < 0) return;
+    // A route renders its markup after the URL changes.
+    let tries = 0;
+    const reveal = () => {
+      const live = threadById(t.id);
+      if (!live) return;
+      if (live.anchor.kind !== 'page' && !targetOf(live) && ++tries < 15) setTimeout(reveal, 100);
+      else revealOnPage(live);
+    };
+    reveal();
   }
-  function openMenu() {
-    const openN = views().filter((v) => !v.parentId && v.status === 'open').length;
-    const n = drafts.length;
-    const ds = `${n} draft${n === 1 ? '' : 's'}`;
-    menu.innerHTML = [
-      `<div class="mhead">${escapeHtml(SITE)} · ${openN} open · ${ds}</div>`,
-      `<button class="mi" data-m="pick">✎ new comment</button>`,
-      `<button class="mi" data-m="copyall">⧉ copy all</button>`,
-      ...(n
-        ? [
-            `<button class="mi" data-m="copydrafts">⧉ copy ${ds}</button>`,
-            `<button class="mi" data-m="publish">↑ publish ${ds}</button>`,
-            `<button class="mi" data-m="delall">⌫ delete ${ds}</button>`,
-          ]
-        : []),
-      `<button class="mi" data-m="pins">${pinsHidden ? `${EYE_OFF} show numbers` : `${EYE} hide numbers`}</button>`,
-      `<button class="mi" data-m="min">– minimize</button>`,
-      `<button class="mi" data-m="hide">✕ hide until Shift+C</button>`,
-    ].join('');
-    menu.classList.add('show');
-    requestAnimationFrame(() => menu.classList.add('in'));
-    menuOpen = true;
-    menu.querySelectorAll<HTMLElement>('.mi').forEach((b) => {
-      if (b.dataset.m === 'delall') {
-        // Armed confirm: the first click flips the item to "confirm?" and keeps
-        // the menu open; only the second click deletes.
-        armConfirm(b, `⌫ delete ${ds}`, () => {
-          drafts = [];
-          saveDrafts();
-          closeMenu();
-          render();
-          toast('drafts deleted');
-        });
-        return;
-      }
-      b.onclick = () => {
-        closeMenu();
-        const m = b.dataset.m;
-        if (m === 'pick') setPick(true);
-        else if (m === 'copyall') void clip(`comments-${SITE}.md`, commentsMarkdown());
-        else if (m === 'copydrafts') void clip(`comment-drafts-${SITE}.md`, draftsMarkdown());
-        else if (m === 'publish') void publishAll();
-        else if (m === 'pins') {
-          pinsHidden = !pinsHidden;
-          localStorage.setItem(key('pins'), pinsHidden ? '1' : '0');
-          render();
-        } else if (m === 'min') {
-          collapsed = true;
-          localStorage.setItem(key('collapsed'), '1');
-          applyCollapsed();
-        } else if (m === 'hide') {
-          hidden = true;
-          localStorage.setItem(key('hidden'), '1');
-          applyHidden();
-        }
+
+  /** Goes to the page a thread is on, where the widget opens it. */
+  function goToPage(t: Thread) {
+    // The widget on that page reads it under its own site.
+    localStorage.setItem(storageKey(t.site, 'goto'), t.id);
+    // A route change keeps this document, so it never boots to read the key.
+    goto = t.id;
+    location.assign(pageHref(t.page, t.site, topWhere()));
+  }
+
+  async function openMention(site: string, threadId: string) {
+    const item = mentionItems?.find((m) => m.site === site && m.threadId === threadId);
+    if (!item) return;
+    const t = threads.find((x) => x.site === site && x.id === threadId);
+    if (t && rankOf(t) >= 0) return showThread(t);
+    if (t?.page) return goToPage(t);
+    const url = await siteUrl(site);
+    if (url) location.assign(mentionHref(item, url));
+    else toast('Could not find that site');
+  }
+
+  const idOf = (el: HTMLElement) => el.closest<HTMLElement>('[data-id]')?.dataset.id ?? '';
+  const commands: Record<string, (el: HTMLElement) => void> = {
+    pin: (el) => {
+      const t = threadById(idOf(el));
+      if (!t) return;
+      if (panel.open) expand(t.id);
+      else openThreadPop(t, el.getBoundingClientRect());
+    },
+    expand: (el) => {
+      const t = threadById(idOf(el));
+      if (!t) return;
+      if (t.page && rankOf(t) < 0) return goToPage(t);
+      expand(t.id);
+      revealOnPage(t);
+    },
+    collapse,
+    scope: (el) => {
+      panel.scope = parseScope(el.dataset.v ?? null);
+      remember('scope', panel.scope);
+      panel.expanded = null;
+      setMentionsView(false);
+      render();
+    },
+    'mentions-tab': () => {
+      setMentionsView(true);
+      panel.expanded = null;
+      armed = null;
+      render();
+      void refreshMentions();
+    },
+    mentions: () => {
+      setMentionsView(true);
+      panel.expanded = null;
+      if (panel.open) {
+        render();
+        void refreshMentions();
+      } else setPanelOpen(true);
+    },
+    'open-mention': (el) => void openMention(el.dataset.site ?? '', el.dataset.v ?? ''),
+    'pick-mention': (el) => choosePick(Number(el.dataset.v)),
+    filter: (el) => setFilter(parseFilter(el.dataset.v ?? null)),
+    'status-menu': (el) => toggleMenu(statusItems, el),
+    'more-menu': (el) => toggleMenu(commandItems(true), el, commandHead),
+    'goto-page': (el) =>
+      location.assign(pageHref(el.dataset.v ?? '/', el.dataset.site ?? SITE, topWhere())),
+    close: () => setPanelOpen(false),
+    panel: () => setPanelOpen(!panel.open),
+    pick: pickOrQuote,
+    'page-comment': () => {
+      setPick(false);
+      const capture: Capture = {
+        el: document.documentElement,
+        anchor: { kind: 'page' },
+        range: null,
+        home: homeAt(document, SITE),
       };
-    });
-  }
+      openCompose(capture, PAGE_CORNER.x + 28, PAGE_CORNER.y, 'done');
+    },
+    min: () => setCollapsed(true),
+    restore: () => setCollapsed(false),
+    resolve: (el) => void setStatus(idOf(el), 'resolve'),
+    reopen: (el) => void setStatus(idOf(el), 'reopen'),
+    read: (el) => markRead(idOf(el)),
+    unread: (el) => markUnread(idOf(el)),
+    delete: (el) => {
+      armed = idOf(el);
+      render();
+      (popThread ? pop : panelEl)
+        .querySelector<HTMLElement>('[data-act="confirm-delete"]')
+        ?.focus();
+    },
+    disarm: () => {
+      armed = null;
+      render();
+    },
+    'confirm-delete': (el) => {
+      const t = threadById(idOf(el));
+      if (t) void deleteThread(t);
+    },
+    reply: (el) => void sendReply(idOf(el)),
+    'copy-all': () => void clip(`comments-${SITE}.md`, commentsMarkdown()),
+    'old-drafts-publish': () => void publishOldDrafts(),
+    'old-drafts-discard': () => {
+      if (unsent.discard()) toast('Discarded');
+      render();
+    },
+    'toggle-pins': togglePins,
+    'sel-comment': () => {
+      if (bar.kind !== 'selection') return;
+      const { range } = bar;
+      closeBar();
+      const end = caretAfter(range);
+      const hit = end && quoteAt(range, end.x, end.y);
+      if (hit && end) openCompose(hit, end.x, end.y, 'done');
+      else toast('Could not quote that selection');
+    },
+    'sel-react': () => {
+      if (bar.kind === 'selection') showBar({ ...bar, step: 'emoji' });
+    },
+    emoji: (el) => {
+      const emoji = parseEmoji(el.dataset.v);
+      const from = bar;
+      closeBar();
+      if (!emoji) return;
+      if (from.kind === 'selection') void reactOnPage(from.range, emoji);
+      else if (from.kind === 'target') void setReaction(from.thread, from.to, emoji, 'add');
+    },
+    react: (el) => {
+      const emoji = parseEmoji(el.dataset.v);
+      if (emoji) void setReaction(idOf(el), el.dataset.to ?? '', emoji, 'toggle');
+    },
+    'react-menu': (el) => {
+      if (bar.kind === 'target' && bar.to === el.dataset.to) return closeBar();
+      showBar({
+        kind: 'target',
+        thread: idOf(el),
+        to: el.dataset.to ?? '',
+        from: el.getBoundingClientRect(),
+      });
+    },
+    hide: () => {
+      hidden = true;
+      remember('hidden', '1');
+      applyHidden();
+    },
+  };
+
+  root.addEventListener('click', (e) => {
+    const el = (e.target as Element).closest<HTMLElement>('[data-act]');
+    if (!el || (el as HTMLButtonElement).disabled) return;
+    const act = el.dataset.act!;
+    const run = commands[act];
+    if (!run) return;
+    if (el.closest('.menu') || (act !== 'status-menu' && act !== 'more-menu')) closeMenu();
+    const disarmed = act !== 'old-drafts-discard' && unsent.disarm();
+    run(el);
+    // After the command, which may anchor to `el`, and only if it did not render: that drops its focus.
+    if (disarmed && panelEl.querySelector('.old-drafts .danger')) render();
+  });
+  // Pressing Comment or the quick bar must not collapse a selection made first.
+  root.addEventListener('mousedown', (e) => {
+    const target = e.target as Element;
+    if (target.closest('[data-act="pick"], .qbar, .mpick')) e.preventDefault();
+    if (menuOpen && !e.composedPath().includes(menu)) closeMenu();
+    if (!e.composedPath().includes(qbar) && !target.closest('[data-act="react-menu"]')) closeBar();
+  });
+  // A sign-in picture that fails to load (expired, blocked) leaves the initials under it.
+  root.addEventListener(
+    'error',
+    (e) => {
+      if (e.target instanceof HTMLImageElement && e.target.closest('.av')) e.target.remove();
+    },
+    true,
+  );
+  root.addEventListener('input', (e) => {
+    const ta = e.target;
+    if (!(ta instanceof HTMLTextAreaElement)) return;
+    autogrow(ta);
+    if (ta.dataset.keep) buffers.set(ta.dataset.keep, ta.value);
+    const send = ta.parentElement?.querySelector<HTMLButtonElement>('.send');
+    if (send) send.disabled = !ta.value.trim();
+    updatePicker(ta);
+    updateHint(ta);
+  });
+  const CARET_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'Home', 'End']);
+  root.addEventListener('keyup', (e) => {
+    const ta = e.target;
+    if (ta instanceof HTMLTextAreaElement && CARET_KEYS.has((e as KeyboardEvent).key))
+      updatePicker(ta);
+  });
+  root.addEventListener('click', (e) => {
+    if (e.target instanceof HTMLTextAreaElement) updatePicker(e.target);
+  });
+  root.addEventListener('focusout', (e) => {
+    if (pick && e.target === pick.ta) closePicker();
+  });
+  root.addEventListener('keydown', (ev) => {
+    const e = ev as KeyboardEvent;
+    const t = e.target as HTMLElement;
+    if ((e.key === 'Enter' || e.key === ' ') && t.matches('article[data-act]')) {
+      e.preventDefault();
+      commands[t.dataset.act!]?.(t);
+      return;
+    }
+    if (!(t instanceof HTMLTextAreaElement) || !t.dataset.keep) return;
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      if (t.dataset.reply) void sendReply(t.dataset.reply);
+    }
+    if (e.key === 'Escape' && !popThread) t.blur();
+  });
   for (const el of [fab, nub]) {
     el.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (menuOpen) closeMenu();
-      else openMenu();
+      toggleMenu(commandItems(false), el, commandHead);
     });
   }
-  // Interactions elsewhere in the widget dismiss the menu (page-side clicks are
-  // handled by the document-level closer — they never cross the shadow root).
-  root.addEventListener('mousedown', (e) => {
-    if (menuOpen && !e.composedPath().includes(menu)) closeMenu();
-  });
 
   // The hotkey survives hiding: it toggles the whole host in and out.
   const onKey = (e: KeyboardEvent) => {
+    if (pickerKey(e)) return;
     if (e.key === 'Escape') {
       setPick(false);
       closePop();
       closeMenu();
+      closeBar();
     }
     // composedPath, not e.target: this listener sits outside our shadow root,
     // so retargeting would report the host <div> for keys typed in the widget's
@@ -1117,32 +2049,135 @@ interface BdDoc {
       !typing
     ) {
       hidden = !hidden;
-      localStorage.setItem(key('hidden'), hidden ? '1' : '0');
+      remember('hidden', hidden ? '1' : '0');
       applyHidden();
     }
   };
 
-  document.addEventListener('mousemove', onMove, true);
-  document.addEventListener('click', onClick, true);
-  document.addEventListener('keydown', onKey, true);
-  // Click-away closes the open popover, mirroring Esc. Bubble phase on purpose:
-  // interaction inside the widget stops at the shadow root (isolation guard
-  // above), so any mousedown that reaches here happened on the page itself.
-  // Pick-clicks are safe too — the popover only opens on the later click event.
-  document.addEventListener('mousedown', () => {
-    if (pop.classList.contains('show')) closePop();
+  const onClickAway = () => {
+    if (popHasUnsavedText()) nudge();
+    else if (pop.classList.contains('show')) closePop();
     closeMenu();
+    closeBar();
+  };
+  for (const scroller of [panelEl, pop])
+    scroller.addEventListener(
+      'scroll',
+      () => {
+        if (bar.kind === 'target') closeBar();
+        placePicker();
+      },
+      true,
+    );
+  // Slides, tabs and accordions swap what's on screen with a class or style
+  // flip and fire no event of their own — watch the markup so pins follow.
+  const markup = new MutationObserver((records) => {
+    let move = false;
+    for (const r of records) {
+      if (r.type !== 'characterData') move = true;
+      if (r.type === 'attributes') continue;
+      for (const c of textCache.values()) {
+        if (!c.mutatedSinceResolve && c.scope.contains(r.target)) {
+          c.mutatedSinceResolve = true;
+          move = true;
+        }
+      }
+    }
+    if (move) scheduleReposition();
   });
-  // Reposition pins on scroll; the popover stays put (it's fixed) so a scrolling
-  // textarea can't dismiss it.
-  addEventListener('scroll', scheduleReposition, true);
-  addEventListener('resize', scheduleReposition, true);
-  // History-routed navigation changes the page identity — re-filter the pins.
-  addEventListener('popstate', () => render());
+  const wired = new WeakSet<Document>();
+  /** Listens on the top page and on every same-origin frame not yet wired. */
+  function wire() {
+    for (const doc of pageDocs()) {
+      const win = doc.defaultView;
+      if (!win || wired.has(doc)) continue;
+      wired.add(doc);
+      doc.addEventListener('mousemove', onMove, true);
+      doc.addEventListener('mousedown', onDown, true);
+      doc.addEventListener('mouseup', onUp, true);
+      doc.addEventListener('click', onClick, true);
+      doc.addEventListener('keydown', onKey, true);
+      doc.addEventListener('selectionchange', checkSelection);
+      doc.addEventListener('mousedown', onClickAway, false);
+      // A frame's load event does not bubble, but a capture listener sees it.
+      doc.addEventListener('load', onFrameLoad, true);
+      // History- and hash-routed navigation changes the page identity — re-filter the pins.
+      win.addEventListener('popstate', onHistory);
+      win.addEventListener('hashchange', onHistory);
+      // Reposition pins on scroll; the popover stays put (it's fixed) so a
+      // scrolling textarea can't dismiss it.
+      win.addEventListener('scroll', scheduleReposition, true);
+      win.addEventListener('resize', scheduleReposition, true);
+      // A cross-fade leaves the incoming element at opacity 0 for the length of
+      // its transition, long after the class flip — re-place when it lands too.
+      win.addEventListener('transitionend', scheduleReposition, true);
+      win.addEventListener('animationend', scheduleReposition, true);
+      markup.observe(doc.documentElement, {
+        subtree: true,
+        childList: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'open'],
+      });
+    }
+  }
+  function onFrameLoad(e: Event) {
+    const t = e.target as Element;
+    if (t.nodeType !== Node.ELEMENT_NODE || !frameDoc(t)) return;
+    wire();
+    render();
+  }
+  let goto: string | null = null;
+  function onHistory() {
+    // A hash change fires both popstate and hashchange.
+    if (view().key !== shown.key) render();
+    takeGoto();
+  }
+
+  /** Opens the thread a click on another page asked for, once its threads have
+   *  loaded: after a reload, or after a route change that kept this document. */
+  function takeGoto() {
+    const t = threadById(goto ?? '');
+    if (!t) return;
+    goto = null;
+    if (recall('goto') === t.id) localStorage.removeItem(storageKey(SITE, 'goto'));
+    showThread(t);
+  }
+  wire();
+
+  const visible = () => document.visibilityState === 'visible' && !hidden;
+  setInterval(() => visible() && void refreshMentions(), 60_000);
+  document.addEventListener('visibilitychange', () => {
+    if (visible() && Date.now() - mentionsAt > 60_000) void refreshMentions();
+  });
+  // While a site's socket is down, it is polled while a thread there waits on an agent.
+  setInterval(() => {
+    if (!visible()) return;
+    for (const site of shown.sites) {
+      const s = on({ site });
+      if (s.live() || !threads.some((t) => t.site === site && followedByAgent(t, t.replies)))
+        continue;
+      s.refresh().catch((err: unknown) => console.warn('[comments] comments unavailable:', err));
+      s.readBeat().catch((err: unknown) =>
+        console.warn('[comments] agent status unavailable:', err),
+      );
+    }
+  }, 20_000);
 
   // ---- boot -----------------------------------------------------------------
+  goto = recall('goto');
+  if (goto) localStorage.removeItem(storageKey(SITE, 'goto'));
+  if (linked) goto = linked;
+  panelEl.classList.toggle('open', panel.open);
+  layer.classList.toggle('panel-open', panel.open);
   applyHidden();
   applyCollapsed();
   render();
-  void refreshPublished();
+  void on({ site: SITE }).loaded.then(() => {
+    const missing = !!linked && !threadById(linked);
+    takeGoto();
+    if (!missing) return;
+    goto = null;
+    toast('That comment is not on this site');
+  });
 })();
