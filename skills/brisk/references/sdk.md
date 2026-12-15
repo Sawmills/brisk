@@ -13,6 +13,7 @@ const doc = await posts.create({ title: 'Hello', votes: 0 }); // → {id, create
 const all = await posts.list({ sort: '-created', limit: 50 }); // omit opts for oldest-first
 const one = await posts.get(doc.id);
 await posts.update(doc.id, { votes: 1 }); // shallow merge
+await posts.set('2026-11', { title: 'November' }); // your own id: create, or replace every field
 await posts.delete(doc.id);
 
 const stop = posts.subscribe({
@@ -23,10 +24,17 @@ const stop = posts.subscribe({
 });
 ```
 
+The same collections from a terminal or a job, for the site in `--site`:
+`brisk db get|list|put|delete <collection> [id]`, and
+`brisk db put <collection> --jsonl rows.jsonl` for many rows in one run. See
+`brisk --help`.
+
 ## Identity — who's looking at the page
 
 ```js
 const user = await brisk.me(); // { email, name, picture? }
+const { users, next } = await brisk.users({ q: 'ana' }); // a page of people who signed in, best match first
+// users: [{ email, name, picture?, lastSeen, handle }]; pass next as { cursor } for more
 ```
 
 ## AI — server holds the keys

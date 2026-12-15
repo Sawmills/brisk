@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: write # create the GitHub release (and the tag, on manual dispatch)
+  id-token: write # npm trusted publishing (OIDC): no npm token secret
 
 jobs:
   release:
@@ -33,13 +34,16 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Verify cli and sdk versions match
+      # The worker's version is what instances report in x-brisk-version, which
+      # the CLI compares with its own to tell people to update.
+      - name: Verify cli, sdk and worker versions match
         run: |
           V="${{ steps.v.outputs.version }}"
           CLI="$(node -p "require('./cli/package.json').version")"
           SDK="$(node -p "require('./sdk/package.json').version")"
-          if [ "$CLI" != "$V" ] || [ "$SDK" != "$V" ]; then
-            echo "::error::version mismatch — expected $V but cli=$CLI sdk=$SDK"
+          WORKER="$(node -p "require('./worker/package.json').version")"
+          if [ "$CLI" != "$V" ] || [ "$SDK" != "$V" ] || [ "$WORKER" != "$V" ]; then
+            echo "::error::version mismatch — expected $V but cli=$CLI sdk=$SDK worker=$WORKER"
             exit 1
           fi
 
@@ -50,15 +54,25 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm --filter @usebrisk/worker test
 
-      - name: Publish @usebrisk/sdk
-        run: pnpm --filter @usebrisk/sdk publish --no-git-checks
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # Trusted publishing needs npm >= 11.5.1; Node 22 ships npm 10. Both
+      # packages have no dependencies, so plain `npm publish` is what pnpm sent.
+      - run: npm install -g npm@^11.5.1
 
-      - name: Publish @usebrisk/cli
-        run: pnpm --filter @usebrisk/cli publish --no-git-checks
+      # A version already on npm is skipped, so a rerun after a partial publish works.
+      - name: Publish @usebrisk/sdk and @usebrisk/cli
+        run: |
+          V="${{ steps.v.outputs.version }}"
+          for pkg in sdk cli; do
+            if npm view "@usebrisk/$pkg@$V" version >/dev/null 2>&1; then
+              echo "@usebrisk/$pkg@$V is already on npm, skipping"
+            else
+              (cd "$pkg" && npm publish --loglevel verbose)
+            fi
+          done
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          # setup-node's placeholder token would hide a failed OIDC exchange
+          # behind a 404 from the registry.
+          NODE_AUTH_TOKEN: ''
 
       # CHANGELOG.md is the single source of truth for release notes. Pull the
       # pushed version's section out of it (the ### groups + bullets, without the

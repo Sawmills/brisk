@@ -10,15 +10,242 @@ releases are published to
 
 ### Changed
 
-- Compress site files (gzip) and answer a matching `If-None-Match` with
-  `304 Not Modified`. Nothing in front of the Node server compressed, and sites
-  are served with `cache-control: no-cache`, so every visit re-downloaded every
-  file in full. Site responses carry `Vary: Accept-Encoding`. API and auth
-  routes are unchanged.
-- The Node S3 backend keeps etags in their quoted form (`"abc"`), adding the
-  quotes when an S3-compatible server leaves them out.
+- Compress site files (gzip). Nothing in front of the Node server compressed,
+  so every visit downloaded every file uncompressed. Site responses carry
+  `Vary: Accept-Encoding`. API and auth routes, and `Range` requests, are not
+  compressed.
 - Raise the site deployment and file-upload limit from 10 MB to 50 MB, matching
   the dashboard's existing site-size limit.
+
+### Fixed
+
+- **Video and audio** — a video or audio file on a site can be seeked. Site
+  files and uploads answer a `Range` request with the bytes it asked for; the
+  whole file used to come back, which left the player's scrubber nowhere to
+  jump to.
+- **Reloads** — reloading a site no longer downloads files the browser
+  already has. A file that hasn't changed since the last visit is answered with
+  a `304` and no body, where every reload used to send it again in full. That
+  includes the page itself for signed-in viewers, whose pages carry the plugin
+  widgets.
+
+## [0.4.5] - 2026-11-29
+
+### Changed
+
+- **Comments** — a comment posts when you submit it. There is no local draft
+  and no Publish step, so an agent you tag sees the comment at once. Drafts
+  saved by an older version show as one notice in the panel, to publish or
+  discard.
+
+### Fixed
+
+- **Comments** — comments update live on every site, not only on sites that
+  load `/brisk.js`. A reply, an agent's included, used to show only after a
+  reload there.
+
+## [0.4.4] - 2026-11-29
+
+### Added
+
+- **Update notice** — the CLI prints a note (on stderr, once per run) when the
+  instance runs a newer Brisk than the CLI, with the command to update: new
+  features such as labels need a CLI as new as the instance. Every `/api/*`
+  response carries the instance's version in `x-brisk-version`, and
+  `brisk --version` prints the CLI's.
+
+- **Labels** — tag a site with up to five free-form labels, from `"labels"` in
+  `brisk.json` or `brisk deploy --labels a,b` (which also works for a
+  single-file deploy and overrides `brisk.json`). Labels are normalized to
+  lowercase slugs, so `Launch Kit` and `launch_kit` are both `launch-kit`; the
+  CLI refuses a bad one before uploading and the server answers 400. A deploy
+  that sends no labels — including a dashboard drop with no `brisk.json` —
+  keeps the site's current ones, and `--labels ""` clears them.
+- **Dashboard** — each site row shows its labels, and a bar above the list
+  shows every label with how many of the listed sites carry it. Click labels to
+  show only the sites that have all of them, and the counts follow; the
+  selection is in the URL (`/?labels=marketing,dashboard`) so you can share it,
+  and each one is a chip you click to remove. Dropping a folder reads labels from its `brisk.json`.
+- **`brisk labels`** lists every label in use with its site count, most used
+  first (`--json` for agents), from the new `GET /api/labels`. `brisk list`
+  shows each site's labels, and the Brisk skill picks labels for new sites,
+  reusing the ones the instance already has.
+- **Label suggestions** — `brisk labels suggest "<what the site is>"`
+  (`GET /api/labels/suggested`) names the existing labels that fit a site, or
+  says none does. Jev answers it, on instances that set the new optional
+  `TYPESAFE_API_KEY`; without the key the route answers 501.
+- **Whole-page comments** — the comments panel has an **On this page** button
+  for a comment about the page itself, with no element to pick.
+- **People** — Brisk keeps a list of everyone who has signed in, with their
+  sign-in picture. `GET /api/users?q=&cursor=&limit=` and
+  `brisk.users({ q, cursor, limit })` return it a page at a time (20 by
+  default, up to 100), searched on the server: an exact email or handle first,
+  then a prefix of the email, the name or a word in it, then the letters in
+  order (fuzzy). The dashboard lists and searches it, and it feeds the comment
+  `@` picker. Avatars in comments show the picture; agent posts show the
+  agent's logo.
+- **Comments** — tag a teammate with `@name` in a comment or reply. Tagged
+  people see it in a Mentions list on the dashboard and as a badge in the
+  widget; `brisk plugin comments mentions` lists them in the terminal.
+- **Comments** — tag a coding agent (`@claude`, `@codex`, `@opencode`,
+  `@gemini`, `@cursor`, `@copilot`) and a session of it running the Brisk
+  skill follows that thread: it answers every new message, edits and
+  redeploys the site when asked, and posts as that agent on behalf of whoever
+  runs it. `@agent` goes to whichever listening session claims it first. The
+  widget shows which agents are listening. The new
+  `brisk plugin comments listen <site> <agent> [wait]` verb is the loop's one call.
+
+### Changed
+
+- **Dashboard** — a dropped folder's `brisk.json` is no longer uploaded as part
+  of the site, matching `brisk deploy`.
+
+### Fixed
+
+- **Comments on hash-routed sites** — a `#/…` or `#!/…` route is now part of a
+  comment's page, so each route shows only its own comments, and "All pages"
+  groups them by route. Before, every route showed every comment, pinned to
+  whatever element its selector found there. A plain `#section` link still
+  counts as the same page. New comments also store the route they were made on
+  (`route`, a new optional arg of `brisk plugin comments create`), so one
+  made where the URL has no route stays there too, and one made on `/pricing`
+  no longer shows on `/pricing?tab=2`. Comments saved before this still show
+  on every query and route of their path.
+- **Comments on another page** — clicking one now also opens it after a route
+  change that keeps the page loaded, not only after a full reload.
+- **Corner pins** — whole-page pins, and pins whose element is gone, stack down
+  from the top-left corner instead of covering each other; a pin whose element
+  is gone says so in its tooltip.
+
+## [0.4.3] - 2026-11-14
+
+### Added
+
+- **`brisk db`** — read and write a site's `brisk.db` from a terminal or a job:
+  `get`, `list`, `put` (create or replace a doc under your own id, JSON from
+  `--file` or stdin) and `delete`. `put --jsonl <file>` writes many rows in one
+  run, one `{"id":…,"doc":{…}}` per line; lines with the same id land in file
+  order. `--json` prints machine-readable results; a batch reports each row,
+  keeps going when one fails, and exits non-zero if any did. Each request times
+  out after `--timeout` seconds (default 30). The site comes from `--site`,
+  `brisk.json`, or the folder.
+- **`brisk.db` `set(id, fields)`** and **`PUT /api/db/:collection/:id`** —
+  create a doc under an id you choose, or replace all of its fields when it
+  exists (`createdAt` stays, `updatedAt` moves). The response is 201 for a new
+  doc and 200 for a replaced one, and subscribers get `create` or `update` to
+  match. Ids are 1–200 letters, digits and `. _ : -`, starting with a letter or
+  digit.
+- **`/llms.txt`** — everything about Brisk as one text file for coding agents:
+  the companion skill and how to install it, the `/docs` and `/host` pages, the
+  architecture, and the changelog, generated from the repo at build time so it
+  always matches the running version. It is served without a login, private
+  instances included, since the agents it is for can't complete OAuth — apex
+  only, and it holds nothing but the repo's docs.
+- **`/skill`** — a page on every instance that shows the Brisk skill and the
+  commands to install it from that instance, with copy and download buttons.
+  It and the raw files it points at, `/skill.md` and `/sdk.md`, are served
+  without a login like `/llms.txt`, so a teammate or an agent can install the
+  skill before signing in. The dashboard, docs and changelog link to it.
+- **Skill** — the Brisk skill explains plugins and how an agent discovers the
+  ones an instance has (`brisk plugin list`, `/api/plugins`) instead of
+  assuming a registry, and how to act on teammates' comments.
+- **Comments** — discard all your drafts at once: "Discard N drafts" in the
+  panel's ⋯ menu and the toolbar's right-click menu asks for a second click,
+  like discarding one draft.
+- **Comments** — select text before you click and the comment quotes those
+  exact words. The words are highlighted on the page (without changing its
+  markup) and found again after a redeploy; when they are gone, the comment
+  falls back to its element and the thread says the quote is no longer on the
+  page. A plain click pins the comment where you clicked, not the element's
+  corner. `export` and the widget's copy buttons print the quote with the text
+  around it, so an agent knows exactly which words a comment is about. In pick
+  mode, the element under the cursor shows its name.
+- **Comments** — Brisk remembers, per person, which comment threads you have
+  read. `brisk plugin comments seen <site> <id>` marks one read for you and
+  `unseen` marks it unread again; a later reply from someone else makes it
+  unread too.
+- **Comments** — the panel shows each thread's replies and lets you reply,
+  resolve, reopen and delete without leaving it. Threads you haven't read carry
+  a dot and list first; opening one marks it read, and "Mark unread" keeps it
+  on your list, even on a thread only you have posted in. Switch between this
+  page and every page of the site; a thread on another page takes you there.
+  Your unpublished drafts list first under "Your drafts" whatever the filter,
+  and the panel's footer copies every comment as Markdown or, when you have
+  drafts, copies or publishes them all.
+- **Comments** — select text on the page and a small bar offers Comment or
+  React, with no need to enter comment mode first. React posts one of eight
+  emoji (👍 ❤️ 😂 🎉 👀 ✅ ❓ 🔥) on the selected words at once: its pin shows
+  the emoji, and it is a thread like any other, numbered, unread for others,
+  open to replies, resolve and delete.
+- **Comments** — react to any comment or reply with the same emoji. Chips
+  under the text count each emoji and name who left it; click one to add or
+  remove yours. `brisk plugin comments react <site> <id> <emoji>` does the same
+  from the CLI, and `export`, `show` and `list` print reactions, so an agent
+  sees a ✅ or a ❓ on its work. Reactions never make a thread unread.
+- **The dashboard filter matches deployers, not just site names.** Typing a name
+  into the site filter now also matches the people on a site, so your own name
+  finds your sites and a teammate's finds theirs. Both deploy labels count: the
+  one stamped when the site was created and the one from its latest deploy,
+  which a forced overwrite splits apart. No new control and no permission — the
+  same filter over the same list everyone already sees in full.
+
+### Changed
+
+- **Comments** — the panel docks beside the page and pushes it aside instead of
+  covering it (on screens 900px and wider; narrower, it overlays). The widget
+  has a new look: system type, one blue accent, soft shadows, light and dark.
+- **Comments** — pins number once per site instead of per author, so no two
+  pins share a number. Published comments count 1, 2, 3 in the order they were
+  posted, on every page, and keep their number; your drafts come after them
+  and take their final number when you publish.
+
+### Fixed
+
+- **Comments** — the comment and reply boxes show one focus ring. They used to
+  show two, the box's own and a second outline on the text inside it.
+- **Comments** — a half-typed comment no longer vanishes on a stray click: the
+  popover shakes and keeps your text until you save or cancel.
+- **Comments** — a site shown in a frame on another page no longer brings its
+  own toolbar and panel, so a Brisk site that frames another one shows the
+  comments widget once. The widget runs only on the top page.
+- **Comments** — you can comment on content inside a same-origin frame, such as
+  a page that shows each tab in an iframe. A comment on a framed Brisk page is
+  saved on that page's own site and page, so it shows when you open the page on
+  its own too, at its `/s/<site>/` address or on its subdomain, and the page
+  around the frame shows it with its own comments. A frame without comments of
+  its own keeps its comments on the page around it. Before, only the top page
+  outside the frames took comments, and Esc did not leave comment mode after you
+  clicked into a frame.
+- **Comments** — the header of the ⋯ and right-click menus counts only published
+  threads as open. It used to count your unpublished drafts too, so it said
+  "2 open" on a page where nothing was published yet.
+- **Comments** — the widget no longer logs a 404 in the browser console the
+  first time you open a site. It read your unread state by asking for a
+  record that only exists once you have read a thread; it now lists the
+  read-state records and treats a missing one as nothing read yet.
+- The dashboard's drop-to-deploy name step shows the right address form (a
+  subdomain or `/s/<name>/`) when the site URLs the server hands out use a
+  different scheme from the page, as they can behind a TLS-terminating proxy.
+  It compared schemes; it compares hosts now.
+- On an instance with `AUTH=none`, the header no longer shows the shared dev
+  identity (`dev@localhost`) or a presence dot for it: everyone there is the
+  same user, so neither says who is looking. Signed-in users still see their
+  name and the dot.
+
+## [0.4.2] - 2026-08-30
+
+### Fixed
+
+- **Comments** — a pin now hides while the element it marks is hidden. Stacked
+  slides, tabs and accordions keep laying their hidden panels out on screen, so
+  every comment on the page used to pin itself over whatever you were actually
+  looking at. Pins follow the page as it swaps panels, with no reload.
+
+### Changed
+
+- **Comments** — pins number per author: yours count 1, 2, 3 whatever anyone
+  else leaves alongside them, and a draft keeps its number when you publish it.
+  The pin's tooltip and the panel row name whose a comment is.
 
 ## [0.4.1] - 2026-08-11
 
@@ -199,7 +426,11 @@ releases are published to
 - `@usebrisk/cli` and `@usebrisk/sdk` published to npm, cut in lockstep by a
   tag-driven release workflow.
 
-[unreleased]: https://github.com/tomperi/brisk/compare/v0.4.1...HEAD
+[unreleased]: https://github.com/tomperi/brisk/compare/v0.4.5...HEAD
+[0.4.5]: https://github.com/tomperi/brisk/compare/v0.4.4...v0.4.5
+[0.4.4]: https://github.com/tomperi/brisk/compare/v0.4.3...v0.4.4
+[0.4.3]: https://github.com/tomperi/brisk/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/tomperi/brisk/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/tomperi/brisk/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/tomperi/brisk/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/tomperi/brisk/compare/v0.2.0...v0.3.0

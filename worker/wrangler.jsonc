@@ -16,12 +16,13 @@
   },
 
   // Cloudflare Workers Builds installs deps but never runs our build, so the
-  // generated assets — the SDK at /brisk.js, the /changelog page, and the
-  // plugin widget bundles under assets/plugins/ — would be absent from the
-  // deploy. Build the whole workspace (cwd = repo root) before every
-  // `wrangler deploy`. It also runs ahead of `wrangler dev`, so local runs
-  // no longer need a manual `pnpm build` first. (Reviewers: this is why a bare
-  // `wrangler deploy` from a clean checkout still ships every generated asset.)
+  // generated assets — the SDK at /brisk.js, the /changelog page, /llms.txt,
+  // /skill.md, /sdk.md, and the plugin widget bundles under assets/plugins/ —
+  // would be absent from the deploy. Build the whole workspace (cwd = repo
+  // root) before every `wrangler deploy`. It also runs ahead of `wrangler dev`,
+  // so local runs no longer need a manual `pnpm build` first. (Reviewers: this
+  // is why a bare `wrangler deploy` from a clean checkout still ships every
+  // generated asset.)
   "build": {
     "command": "pnpm -r build",
     "cwd": ".."
@@ -80,4 +81,5 @@
   //   DEPLOY_TOKEN          — optional bearer token the CLI uses when AUTH=google
   //   ANTHROPIC_API_KEY     — optional, powers brisk.ai via Claude
   //   OPENAI_API_KEY        — optional, powers brisk.ai via OpenAI
+  //   TYPESAFE_API_KEY      — optional, label suggestions via Jev
 }

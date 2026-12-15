@@ -39,9 +39,99 @@ document.querySelectorAll('.copy[data-copy]').forEach((b) => wireCopy(b));
 
 let sites = [];
 
-function render(filter = '') {
+// `owner` is stamped at creation and `updatedBy` is the latest deployer, so a
+// forced overwrite splits them — both count. `owner` is NULL on older sites.
+const matches = (site, needle) =>
+  site.name.includes(needle) ||
+  [site.owner, site.updatedBy].some((label) => label?.toLowerCase().includes(needle)) ||
+  (site.labels ?? []).some((label) => label.includes(needle));
+
+// ---- label filter -----------------------------------------------------------------
+// The selected labels live in the URL (?labels=marketing,dashboard) so a filtered
+// view is a link you can share. A site shows only when it has every one of them.
+
+const selectedFromUrl = () =>
+  new Set(
+    (new URLSearchParams(location.search).get('labels') ?? '')
+      .split(',')
+      .map((l) => l.trim().toLowerCase())
+      .filter(Boolean),
+  );
+
+let selected = selectedFromUrl();
+
+function setSelected(next) {
+  selected = next;
+  const url = new URL(location.href);
+  if (selected.size) url.searchParams.set('labels', [...selected].join(','));
+  else url.searchParams.delete('labels');
+  // Commas read better than %2C in a link people paste around.
+  history.pushState(null, '', url.href.replace(/%2C/gi, ','));
+  render();
+}
+
+const toggleLabel = (label) => {
+  const next = new Set(selected);
+  if (!next.delete(label)) next.add(label);
+  setSelected(next);
+};
+
+addEventListener('popstate', () => {
+  selected = selectedFromUrl();
+  render();
+});
+
+function labelButton(label, className) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = className;
+  b.textContent = `#${label}`;
+  b.addEventListener('click', () => toggleLabel(label));
+  return b;
+}
+
+/** Selected labels as removable chips, then every other label on the visible
+ *  rows with how many of them carry it: a click never empties the list. */
+function renderLabelBar(visible) {
+  const counts = new Map();
+  for (const site of visible) {
+    for (const label of site.labels ?? []) {
+      if (!selected.has(label)) counts.set(label, (counts.get(label) ?? 0) + 1);
+    }
+  }
+  const chips = [...selected].map((label) => {
+    const chip = labelButton(label, 'chip');
+    chip.title = `stop filtering by ${label}`;
+    chip.append(cell('x', '×'));
+    return chip;
+  });
+  const facets = [...counts]
+    .sort(([a, n], [b, m]) => m - n || a.localeCompare(b))
+    .map(([label, n]) => {
+      const facet = labelButton(label, 'label facet');
+      facet.title = `only sites labelled ${label}`;
+      facet.append(cell('n', String(n)));
+      return facet;
+    });
+  const bar = $('label-filter');
+  bar.replaceChildren(...chips, ...facets);
+  bar.hidden = !bar.childElementCount;
+}
+
+function render() {
   const list = $('site-list');
-  const visible = sites.filter((s) => s.name.includes(filter.toLowerCase()));
+  const typed = $('filter').value.trim();
+  const visible = sites.filter(
+    (s) =>
+      matches(s, typed.toLowerCase()) &&
+      [...selected].every((label) => (s.labels ?? []).includes(label)),
+  );
+  renderLabelBar(visible);
+  const total = `${sites.length} ${sites.length === 1 ? 'site' : 'sites'}`;
+  $('site-count').textContent =
+    typed || selected.size
+      ? `${visible.length} of ${total}, freshest first`
+      : `${total}, freshest first`;
   list.replaceChildren(
     ...visible.map((site) => {
       const li = document.createElement('li');
@@ -64,13 +154,28 @@ function render(filter = '') {
       wireCopy(copy, site.url);
 
       li.append(name, files, size, when, by, copy);
+
+      // Their own line under the name, and only on rows that have any.
+      if (site.labels?.length) {
+        const labels = document.createElement('span');
+        labels.className = 'labels';
+        for (const label of site.labels) {
+          const tag = labelButton(label, selected.has(label) ? 'label on' : 'label');
+          tag.title = selected.has(label)
+            ? `stop filtering by ${label}`
+            : `only sites labelled ${label}`;
+          labels.append(tag);
+        }
+        li.append(labels);
+      }
       return li;
     }),
   );
-  if (!visible.length && filter) {
+  if (!visible.length && (typed || selected.size)) {
     const li = document.createElement('li');
     li.className = 'list-empty';
-    li.textContent = `nothing matches “${filter}”`;
+    const wanted = [typed && `“${typed}”`, ...[...selected].map((l) => `#${l}`)].filter(Boolean);
+    li.textContent = `nothing matches ${wanted.join(' + ')}`;
     list.append(li);
   }
 }
@@ -88,7 +193,7 @@ async function load() {
     const section = $('sites-section');
     section.hidden = false;
     $('site-count').textContent = `couldn't load sites (${res.status}) — try reloading`;
-    $('filter').hidden = true;
+    showFilter(false);
     return;
   }
   ({ sites } = await res.json());
@@ -101,24 +206,184 @@ async function load() {
       const section = $('sites-section');
       section.hidden = false;
       $('site-count').textContent = 'nothing deployed yet — sign in to ship the first site';
-      $('filter').hidden = true;
+      showFilter(false);
     }
     return;
   }
   $('sites-section').hidden = false;
-  $('site-count').textContent =
-    `${sites.length} ${sites.length === 1 ? 'site' : 'sites'}, freshest first`;
-  $('filter').hidden = sites.length < 9;
+  showFilter(sites.length >= 9);
   render();
 }
 
-$('filter').addEventListener('input', (e) => render(e.target.value.trim()));
+/** Hiding the box clears it and repaints. Clearing alone fires no input event,
+ *  so the rows a stale value was hiding would stay hidden with the only control
+ *  that could bring them back gone from the page. */
+function showFilter(on) {
+  $('filter').hidden = !on;
+  if (on || !$('filter').value) return;
+  $('filter').value = '';
+  render();
+}
+
+$('filter').addEventListener('input', () => render());
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === '/' && document.activeElement !== $('filter')) {
+  if (e.key === '/' && !$('filter').hidden && document.activeElement !== $('filter')) {
     e.preventDefault();
     $('filter').focus();
   }
 });
 
-load();
+const sitesLoaded = load();
+
+// ---- mentions & people (members only) --------------------------------------
+
+/** The page as seen from inside its site: `/s/<name>/about` reads as `/about`. */
+function sitePath(page, siteUrl) {
+  const prefix = siteUrl ? new URL(siteUrl).pathname.replace(/\/$/, '') : '';
+  const path = page || '/';
+  return prefix && path.startsWith(`${prefix}/`) ? path.slice(prefix.length) : path;
+}
+
+/** Mirrors the widget's mentionHref: a `?brisk-comment=<id>` query (a hash
+ *  route owns the hash), and a path-form site URL (`/s/<name>/`) may or may not
+ *  already prefix the stored page. */
+function mentionHref(m, siteUrl) {
+  const base = new URL(siteUrl);
+  const page = m.page || '/';
+  const full = page.startsWith(base.pathname)
+    ? page
+    : `${base.pathname.replace(/\/$/, '')}/${page.replace(/^\//, '')}`;
+  const h = full.indexOf('#');
+  const path = h < 0 ? full : full.slice(0, h);
+  const hash = h < 0 ? '' : full.slice(h);
+  const link = `brisk-comment=${encodeURIComponent(m.threadId)}`;
+  return `${base.origin}${path}${path.includes('?') ? '&' : '?'}${link}${hash}`;
+}
+
+const MENTIONS_SHOWN = 8;
+
+async function loadMentions() {
+  const manifest = await fetch('/api/plugins/comments')
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null);
+  if (!manifest?.actions?.mentions) return;
+  const res = await fetch('/api/plugins/comments/actions/mentions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ args: {} }),
+  });
+  if (!res.ok) {
+    console.warn(`[dashboard] mentions unavailable: ${res.status}`);
+    return;
+  }
+  const { result } = await res.json();
+  const mentions = Array.isArray(result) ? result : [];
+  await sitesLoaded;
+  const urls = new Map(sites.map((s) => [s.name, s.url]));
+
+  const unread = mentions.filter((m) => m.unread).length;
+  $('mentions-count').textContent = !mentions.length
+    ? 'no mentions yet — write @name in a comment to tag a teammate'
+    : unread
+      ? `${unread} unread ${unread === 1 ? 'mention' : 'mentions'} of you`
+      : 'mentions of you, all read';
+  $('mention-list').replaceChildren(
+    ...mentions.slice(0, MENTIONS_SHOWN).map((m) => {
+      const li = document.createElement('li');
+      li.className = `mention-row${m.unread ? ' unread' : ''}`;
+
+      const dot = cell('dot', '');
+      dot.setAttribute('aria-label', m.unread ? 'unread' : 'read');
+      const url = urls.get(m.site);
+      const where = document.createElement(url ? 'a' : 'span');
+      where.className = 'name';
+      if (url) where.href = mentionHref(m, url);
+      where.textContent = `${m.site}${sitePath(m.page, url)}`;
+      const who = cell('meta by', m.author || m.email);
+      const text = cell('snippet', m.text);
+      text.title = m.text;
+      const when = cell('meta', timeAgo(m.createdAt));
+
+      li.append(dot, where, who, text, when);
+      return li;
+    }),
+  );
+  $('mention-list').hidden = !mentions.length;
+  $('mentions-section').hidden = false;
+}
+
+const PEOPLE_PAGE = 12;
+
+/** A face for a person row: the sign-in picture, or initials when there is none. */
+function face(u) {
+  const span = cell('face', (u.name || u.email).trim().slice(0, 1).toUpperCase());
+  if (/^https:\/\//.test(u.picture || '')) {
+    const img = document.createElement('img');
+    img.src = u.picture;
+    img.alt = '';
+    img.loading = 'lazy';
+    img.referrerPolicy = 'no-referrer';
+    img.addEventListener('error', () => img.remove());
+    span.append(img);
+  }
+  return span;
+}
+
+/** People, a page at a time from GET /api/users, searched on the server: the
+ *  dashboard never holds the whole org. */
+function loadPeople() {
+  let q = '';
+  let next = null;
+  let asked = 0;
+  const row = (u) => {
+    const li = document.createElement('li');
+    li.className = 'person-row';
+    const email = cell('meta by', u.email);
+    email.title = u.email;
+    li.append(
+      face(u),
+      cell('name', u.name || u.email),
+      email,
+      cell('meta', `seen ${timeAgo(u.lastSeen)}`),
+    );
+    return li;
+  };
+  const page = async (more) => {
+    const ask = ++asked;
+    const params = new URLSearchParams({ limit: String(PEOPLE_PAGE) });
+    if (q) params.set('q', q);
+    if (more && next) params.set('cursor', next);
+    const res = await fetch(`/api/users?${params}`);
+    if (!res.ok) throw new Error(`/api/users: ${res.status}`);
+    const body = await res.json();
+    if (ask !== asked) return;
+    const users = body.users || [];
+    if (!more && !q && !users.length) return;
+    next = body.next || null;
+    if (more) $('people-list').append(...users.map(row));
+    else $('people-list').replaceChildren(...users.map(row));
+    $('people-count').textContent =
+      !more && q && !users.length ? `no one matches "${q}"` : 'people';
+    $('people-more').hidden = !next;
+    $('people-section').hidden = false;
+  };
+  const warn = (err) => console.warn('[dashboard] people unavailable:', err);
+  $('people-more').textContent = 'show more';
+  $('people-more').addEventListener('click', () => page(true).catch(warn));
+  let typing;
+  $('people-filter').addEventListener('input', (e) => {
+    clearTimeout(typing);
+    typing = setTimeout(() => {
+      q = e.target.value.trim();
+      page(false).catch(warn);
+    }, 150);
+  });
+  return page(false);
+}
+
+window.briskWhoami.then((user) => {
+  if (!user) return;
+  loadMentions().catch((err) => console.warn('[dashboard] mentions unavailable:', err));
+  loadPeople().catch((err) => console.warn('[dashboard] people unavailable:', err));
+});

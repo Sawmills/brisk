@@ -165,6 +165,12 @@ export const db = {
           method: 'PATCH',
           body: JSON.stringify(fields),
         }),
+      /** Create the doc under your own id, or replace all of its fields if it exists. */
+      set: (id: string, fields: Record<string, unknown>) =>
+        api<Doc>(`${base}/${encodeURIComponent(id)}`, {
+          method: 'PUT',
+          body: JSON.stringify(fields),
+        }),
       delete: (id: string) =>
         api<{ ok: boolean }>(`${base}/${encodeURIComponent(id)}`, { method: 'DELETE' }),
       /** Live changes for this collection. Returns an unsubscribe function. */
@@ -234,6 +240,22 @@ export function me(): Promise<User> {
     });
   }
   return cachedMe;
+}
+
+export type Member = User & { lastSeen: string; handle: string };
+
+/** One page of the people who have signed in. With `q`: best match first
+ *  (exact, then prefix, then fuzzy); without: by name. Pass `next` back as
+ *  `cursor` for the page after; it is null on the last page. */
+export function users(
+  opts: { q?: string; cursor?: string; limit?: number } = {},
+): Promise<{ users: Member[]; next: string | null }> {
+  const params = new URLSearchParams();
+  if (opts.q) params.set('q', opts.q);
+  if (opts.cursor) params.set('cursor', opts.cursor);
+  if (opts.limit) params.set('limit', String(opts.limit));
+  const query = params.toString();
+  return api<{ users: Member[]; next: string | null }>(`/api/users${query ? `?${query}` : ''}`);
 }
 
 // ---- channels -----------------------------------------------------------------

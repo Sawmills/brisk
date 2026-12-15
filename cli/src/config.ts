@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { noteServerVersion } from './version.js';
 
 // ---- per-folder config (brisk.json) -----------------------------------------
 
@@ -10,6 +11,8 @@ export interface SiteConfig {
   server?: string;
   /** Per-plugin on/off; resolved against the instance's registry at deploy. */
   plugins?: Record<string, boolean>;
+  /** Free-form dashboard tags; `--labels` on deploy overrides them. */
+  labels?: unknown;
 }
 
 export function loadConfig(dir: string): SiteConfig {
@@ -164,10 +167,20 @@ export class ApiError extends Error {
 }
 
 export async function api<T>(conn: Connection, route: string, init: RequestInit = {}): Promise<T> {
+  return (await request<T>(conn, route, init)).body;
+}
+
+/** Like `api`, but also returns the success status (e.g. 201 created vs 200 replaced). */
+export async function request<T>(
+  conn: Connection,
+  route: string,
+  init: RequestInit = {},
+): Promise<{ status: number; body: T }> {
   const res = await fetch(`${conn.server}${route}`, {
     ...init,
     headers: { ...authHeaders(conn), ...(init.headers as Record<string, string>) },
   });
+  noteServerVersion(res.headers.get('x-brisk-version'));
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     let body: unknown = text;
@@ -187,5 +200,5 @@ export async function api<T>(conn: Connection, route: string, init: RequestInit 
       body,
     );
   }
-  return res.json() as Promise<T>;
+  return { status: res.status, body: (await res.json()) as T };
 }

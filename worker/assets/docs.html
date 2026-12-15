@@ -60,6 +60,7 @@
           <a href="/docs">docs</a>
           <a href="/host">hosting</a>
           <a href="/changelog">changelog</a>
+          <a href="/skill">skill</a>
           <a href="https://github.com/tomperi/brisk">source</a>
           <a href="/auth/login" id="signin" hidden>sign in</a>
           <span class="whoami" id="whoami" hidden>
@@ -95,12 +96,29 @@ brisk init my-site     # scaffold (optional — any folder works)
 brisk deploy my-site   # → https://my-site.your-host/
 brisk dev my-site      # redeploy on every save
 brisk list             # everything on this instance
+brisk labels           # labels in use, most used first
+brisk labels suggest "a CVE dashboard for security"  # existing labels that fit
 brisk pull some-site   # download any site's source to remix it</code></pre>
+      <p>
+        When this instance runs a newer Brisk than your CLI, the CLI says so: update with
+        <code>npm install -g @usebrisk/cli@latest</code> to get the new features.
+      </p>
       <p>
         Signed-in members can also skip the CLI entirely: drag a folder anywhere onto the dashboard,
         name it, launch. Deploys are atomic: files upload to a fresh version, then the live pointer
         swaps. Site names are first come, never owned. Anyone signed in can overwrite anything,
         including this dashboard (deploy a site called <code>home</code>).
+      </p>
+      <p>
+        <strong>Labels</strong> help teammates find a site on the dashboard: put up to five in
+        <code>brisk.json</code> — <code>{ "labels": ["dashboard", "security"] }</code> — or pass
+        <code>brisk deploy --labels dashboard,security</code>, which wins over
+        <code>brisk.json</code>. <code>brisk labels</code> lists the labels already in use, so reuse
+        one before you make a new one; where the instance has suggestions,
+        <code>brisk labels suggest "&lt;what the site is&gt;"</code> names the ones that fit. A
+        deploy with neither keeps the site's labels, and <code>--labels ""</code> clears them. On
+        the dashboard, click labels to list only the sites that have all of them; the link
+        (<code>/?labels=dashboard,security</code>) is shareable.
       </p>
       <p>
         Every publish is a versioned snapshot. Only the current version is ever served; by default
@@ -141,6 +159,7 @@ brisk pull some-site   # download any site's source to remix it</code></pre>
 const doc = await posts.create({ title: 'Hello', votes: 0 });
 const all = await posts.list({ sort: '-created', limit: 50 });
 await posts.update(doc.id, { votes: doc.votes + 1 });  // shallow merge
+await posts.set('2026-11', { title: 'November' });    // your own id: create, or replace every field
 await posts.delete(doc.id);
 
 // realtime: fires for every change anyone makes
@@ -150,8 +169,11 @@ const stop = posts.subscribe({
   onDelete: (id) => {},
 });</code></pre>
       <p>
-        Docs carry <code>id</code>, <code>createdAt</code>, <code>updatedAt</code>. Collections are
-        namespaced per site, so name things whatever you like — except the reserved
+        Docs carry <code>id</code>, <code>createdAt</code>, <code>updatedAt</code>.
+        <code>set(id, fields)</code> picks the id itself (letters, digits, <code>. _ : -</code>, up
+        to 200, starting with a letter or digit) and keeps <code>createdAt</code> when it replaces a
+        doc; from a script, <code>brisk db put</code> does the same. Collections are namespaced per
+        site, so name things whatever you like — except the reserved
         <code>_plugin:*</code> namespace: plugin data reads (and subscribes) like any collection,
         but writing it goes through the plugin's own <a href="#plugins">actions</a>, which stamp the
         author and keep the audit trail honest.
@@ -164,7 +186,12 @@ const stop = posts.subscribe({
       </p>
       <pre><code>const user = await brisk.me();
 // { email: 'sam@yourco.com', name: 'Sam', picture: '…' }
-// rejects with a 401 for signed-out visitors on a public instance</code></pre>
+// rejects with a 401 for signed-out visitors on a public instance
+
+const { users, next } = await brisk.users({ q: 'sam' });
+// one page of the people who have signed in, best match first (exact, prefix, then fuzzy):
+// users: [{ email, name, picture?, lastSeen, handle }, …]
+// next: pass it back as { cursor: next } for the following page; null on the last one</code></pre>
 
       <h2 id="ai"><a href="#ai">AI</a></h2>
       <p>
@@ -206,19 +233,31 @@ room.leave();</code></pre>
       </p>
       <pre><code>{ "name": "my-site", "plugins": { "comments": false } }</code></pre>
       <p>
-        <strong>Comments</strong> (on by default) lets teammates leave feedback on any element.
-        Notes start as local drafts (copy them as markdown for an agent — drafts sit in the
-        browser's localStorage, which path-mode sites share, so local ≠ private); publish to share
-        with realtime + a best-effort audit trail. Drive it from the terminal — the same verbs an
-        agent uses:
+        <strong>Comments</strong> (on by default) lets teammates leave feedback on any element. A
+        note posts when you submit it and shows to teammates live, with a best-effort audit trail.
+        Drive it from the terminal — the same verbs an agent uses:
       </p>
       <pre><code>brisk plugin comments list   my-site        # open feedback, as a table
 brisk plugin comments export my-site        # markdown an agent can act on
 brisk plugin comments reply  my-site &lt;id&gt; "fixed it"
-brisk plugin comments resolve my-site &lt;id&gt;</code></pre>
+brisk plugin comments resolve my-site &lt;id&gt;
+brisk plugin comments mentions              # comments that @mention you, on any site
+brisk plugin comments listen  my-site codex 25        # an agent loop: threads waiting for @codex (or @agent)
+brisk plugin comments reply   my-site &lt;id&gt; "done" codex  # answer as that agent</code></pre>
       <p>
-        The widget minimizes to a corner bubble you click to reopen; <code>Shift+C</code> fully
-        hides it. <code>brisk plugin list</code> shows what's installed;
+        Type <code>@</code> in a comment to tag a teammate; they see it in their Mentions list on
+        the dashboard. Tag a coding agent (<code>@claude</code>, <code>@codex</code>,
+        <code>@opencode</code>, <code>@gemini</code>, <code>@cursor</code>, <code>@copilot</code>)
+        and a teammate's session of it, running the Brisk skill, follows the thread: it answers
+        every new message there and can edit and redeploy the site. <code>@agent</code> goes to
+        whichever listening agent takes it first.
+      </p>
+      <p>
+        The comments panel lists the threads on the page (or the whole site), unread first: open one
+        to read and answer its replies, resolve, reopen or delete it, or mark it unread to come back
+        to it. On wide screens it docks beside the page instead of covering it. The widget minimizes
+        to a corner bubble you click to reopen; <code>Shift+C</code> fully hides it.
+        <code>brisk plugin list</code> shows what's installed;
         <code>brisk plugin &lt;id&gt; --help</code>
         lists a plugin's verbs, loaded live from the server.
       </p>
@@ -239,6 +278,8 @@ brisk plugin comments resolve my-site &lt;id&gt;</code></pre>
       <footer>
         <span>brisk</span>
         <a href="/">home</a>
+        <a href="/skill">skill</a>
+        <a href="/llms.txt">llms.txt</a>
         <a href="https://shopify.engineering/quick">inspired by Shopify's Quick</a>
       </footer>
     </main>
