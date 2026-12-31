@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: namespace-profile-sawmills-runner;overrides.cache-tag=brisk-release
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - uses: pnpm/action-setup@v6
